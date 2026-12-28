@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "task_id": "saas_rls_tenant_recover_16989",
+  "description": "Coupled multi-tenant SaaS fault diagnosis and recovery DAG across broken baseline & seed=516989 (m1), FORCE ROW LEVEL SECURITY + SET LOCAL pool hygiene (m2), weighted token-bucket fair dispatch + lossless DLQ quarantine (m3), and crash-consistent SELECT FOR UPDATE billing replay + 3-gate HTTP 409->200 quarantine restore (m4).",
+  "milestones": [
+    {
+      "id": "m1",
+      "title": "Broken 2-Container Multi-Tenant Baseline & Deterministic Seed=516989",
+      "depends_on": [],
+      "checkpoint_dir": "checkpoints/m1",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Seed=516989 deterministically produces 40 tenants, 15,000 usage_events, 11,200 webhook_events (10,000 noisy retry flood), and 8 orphaned downgrade holds with invariant SHA-256",
+        "Baseline reproduces pooled RLS context bleed (missing FORCE RLS + session set_config), naive FIFO retry starvation, non-idempotent billing drift, and ungated HTTP 200 quarantine lift"
+      ]
+    },
+    {
+      "id": "m2",
+      "title": "FORCE ROW LEVEL SECURITY & Transaction-Local SET LOCAL TenantPool",
+      "depends_on": ["m1"],
+      "checkpoint_dir": "checkpoints/m2",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "All 6 tenant-scoped tables owned by non-superuser saas_app enforce ENABLE + FORCE ROW LEVEL SECURITY in pg_class",
+        "2,400 concurrent cross-tenant probes yield 0 cross-tenant reads and recycled pool connections retain zero app.tenant_id bleed across normal exits and rollbacks"
+      ]
+    },
+    {
+      "id": "m3",
+      "title": "Weighted Token-Bucket Fair Dispatch & Lossless DLQ Quarantine",
+      "depends_on": ["m1", "m2"],
+      "checkpoint_dir": "checkpoints/m3",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Under active 10,000-event retry flood from tnt_0007, healthy peer webhooks achieve 100% delivery with p95 < 120ms and enterprise tier out-schedules starter tier",
+        "Noisy tenant is quarantined at DLQ threshold with all 10,000 storm events preserved losslessly in dlq_entries (0 dropped events)"
+      ]
+    },
+    {
+      "id": "m4",
+      "title": "Crash-Consistent Billing Replay ($0.00 Drift) & 3-Gate HTTP 409->200 Restore",
+      "depends_on": ["m2", "m3"],
+      "checkpoint_dir": "checkpoints/m4",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Real SIGKILL mid-batch crash replay, concurrent tenant locks, and checkpoint rewind yield $0.00 drift across 15,000 usage events with 0 orphaned holds and 0 negative balances",
+        "POST /api/v1/admin/tenants/{id}/recover returns HTTP 409 until RLS isolation, drained DLQ, and quota parity all pass, then lifts quarantine with HTTP 200"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+[project]
+name = "saas-rls-tenant-recover-16989"
+version = "1.0.0"
+description = "Harbor B4 expert fault diagnosis and recovery lab for multi-tenant SaaS RLS, webhook fairness, crash-consistent billing, and gated quarantine restore"
+requires-python = ">=3.12"
+license = {text = "MIT"}
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "app",
+    "seed_tenants",
+    "conftest",
+    "golden_oracle",
+    "storm_billing_helpers",
+    "mutant_catalog",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

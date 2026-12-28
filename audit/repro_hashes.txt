@@ -1,0 +1,10 @@
+seed=516989
+tenants=40
+usage_events=15000
+webhook_events=11200
+noisy_storm_events=10000
+build_1_seconds=22.00
+build_2_seconds=17.09
+build_1_dataset_sha256=62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0
+build_2_dataset_sha256=62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0
+identical=true

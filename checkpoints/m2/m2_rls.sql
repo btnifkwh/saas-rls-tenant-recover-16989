@@ -1,0 +1,9 @@
+-- SPDX-License-Identifier: MIT
+-- Checkpoint M2 SQL migration: enforce FORCE ROW LEVEL SECURITY on all 6 tenant tables.
+
+ALTER TABLE webhook_events FORCE ROW LEVEL SECURITY;
+ALTER TABLE dlq_entries FORCE ROW LEVEL SECURITY;
+ALTER TABLE usage_events FORCE ROW LEVEL SECURITY;
+ALTER TABLE billing_holds FORCE ROW LEVEL SECURITY;
+ALTER TABLE billing_ledger FORCE ROW LEVEL SECURITY;
+ALTER TABLE reconcile_checkpoints FORCE ROW LEVEL SECURITY;

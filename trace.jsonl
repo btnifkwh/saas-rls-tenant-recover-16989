@@ -1,0 +1,8 @@
+{"timestamp": "2026-12-27T14:40:00Z", "wait_ms": 1210.5, "input_tokens": 3540, "output_tokens": 1860, "milestone_id": "m1", "phase": "scaffold_baseline_schema_and_seed_516989", "status": "ok"}
+{"timestamp": "2026-12-27T14:44:20Z", "wait_ms": 1890.3, "input_tokens": 4120, "output_tokens": 2190, "milestone_id": "m1", "phase": "reproduce_rls_bleed_starvation_drift_and_ungated_restore", "status": "ok"}
+{"timestamp": "2026-12-27T14:49:10Z", "wait_ms": 1740.0, "input_tokens": 5210, "output_tokens": 2680, "milestone_id": "m2", "phase": "enforce_force_rls_and_set_local_tenant_pool", "status": "ok"}
+{"timestamp": "2026-12-27T14:53:35Z", "wait_ms": 1610.4, "input_tokens": 4760, "output_tokens": 2050, "milestone_id": "m2", "phase": "verify_2400_rls_probes_and_pool_hygiene", "status": "ok"}
+{"timestamp": "2026-12-27T14:58:50Z", "wait_ms": 2250.8, "input_tokens": 5980, "output_tokens": 3140, "milestone_id": "m3", "phase": "implement_weighted_token_bucket_and_lossless_dlq_quarantine", "status": "ok"}
+{"timestamp": "2026-12-27T15:03:15Z", "wait_ms": 1820.2, "input_tokens": 4910, "output_tokens": 2230, "milestone_id": "m3", "phase": "verify_healthy_p95_under_120ms_and_10k_dlq_preservation", "status": "ok"}
+{"timestamp": "2026-12-27T15:08:40Z", "wait_ms": 2410.6, "input_tokens": 6350, "output_tokens": 3420, "milestone_id": "m4", "phase": "implement_idempotent_for_update_reconciler_and_3gate_recover", "status": "ok"}
+{"timestamp": "2026-12-27T15:13:55Z", "wait_ms": 1975.1, "input_tokens": 5620, "output_tokens": 2540, "milestone_id": "m4", "phase": "verify_sigkill_replay_zero_drift_and_409_to_200_restore", "status": "ok"}

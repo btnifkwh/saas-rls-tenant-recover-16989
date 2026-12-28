@@ -1,0 +1,126 @@
+ Container ch16989-db-1 Running 
+ Container ch16989-db-1 Waiting 
+ Container ch16989-db-1 Healthy 
+ Container ch16989-grader-run-640334ae2d2b Creating 
+ Container ch16989-grader-run-640334ae2d2b Created 
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python3.12
+cachedir: /tmp/pytest_cache
+rootdir: /tests
+plugins: anyio-4.16.0
+collecting ... collected 5 items
+
+../tests/test_outputs.py::test_m1_seed_516989_determinism_and_dataset_counts PASSED [ 20%]
+../tests/test_outputs.py::test_m2_force_rls_2400_concurrent_probes_and_pool_hygiene FAILED [ 40%]
+../tests/test_outputs.py::test_m3_fair_dispatch_slo_weighted_share_and_lossless_dlq FAILED [ 60%]
+../tests/test_outputs.py::test_m4_crash_consistent_billing_sigkill_replay_and_parity FAILED [ 80%]
+../tests/test_outputs.py::test_m4_gated_quarantine_restore_409_to_200_lifecycle FAILED [100%]
+
+=================================== FAILURES ===================================
+__________ test_m2_force_rls_2400_concurrent_probes_and_pool_hygiene ___________
+
+seeded_db = {'dataset_sha256': '62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0', 'noisy_storm_events': 10000, 'orphaned_holds': 8, 'seed': 516989, ...}
+
+    def test_m2_force_rls_2400_concurrent_probes_and_pool_hygiene(seeded_db: dict[str, Any]) -> None:
+        """Verify FORCE RLS on all 6 tables, 0 leaks across 2,400 probes, and clean pool reset."""
+        _ = seeded_db
+        catalog = asyncio.run(audit_rls_catalog_admin())
+        assert len(catalog) == 6
+        for tbl, info in catalog.items():
+            assert info["enabled"] is True, f"RLS not enabled on {tbl}"
+>           assert info["forced"] is True, f"FORCE ROW LEVEL SECURITY missing on {tbl}"
+E           AssertionError: FORCE ROW LEVEL SECURITY missing on billing_holds
+E           assert False is True
+
+/tests/test_outputs.py:48: AssertionError
+__________ test_m3_fair_dispatch_slo_weighted_share_and_lossless_dlq ___________
+
+seeded_db = {'dataset_sha256': '62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0', 'noisy_storm_events': 10000, 'orphaned_holds': 8, 'seed': 516989, ...}
+
+    def test_m3_fair_dispatch_slo_weighted_share_and_lossless_dlq(seeded_db: dict[str, Any]) -> None:
+        """Verify <120ms healthy p95 under 10k storm, tier fairness, and lossless DLQ quarantine."""
+        _ = seeded_db
+        with live_server({"DISPATCH_AUTOSTART": "1", "DISPATCH_WORKERS": "16"}) as (url, _):
+            time.sleep(0.05)
+            all_peers = [f"tnt_{i:04d}" for i in range(1, 20) if f"tnt_{i:04d}" != NOISY_TENANT_ID]
+            latencies_ms: list[float] = []
+            total_undelivered = 0
+            for wave in range(6):
+                batch_peers = all_peers[(wave % 3) * 6 : (wave % 3 + 1) * 6]
+                wave_lats, undel = asyncio.run(
+                    dispatch_and_measure_healthy_wave(url, batch_peers, wave, timeout_s=2.5)
+                )
+                latencies_ms.extend(wave_lats)
+                total_undelivered += undel
+                time.sleep(0.025)
+    
+>           assert total_undelivered == 0, f"{total_undelivered} healthy peer webhooks starved"
+E           AssertionError: 36 healthy peer webhooks starved
+E           assert 36 == 0
+
+/tests/test_outputs.py:127: AssertionError
+__________ test_m4_crash_consistent_billing_sigkill_replay_and_parity __________
+
+seeded_db = {'dataset_sha256': '62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0', 'noisy_storm_events': 10000, 'orphaned_holds': 8, 'seed': 516989, ...}
+
+    def test_m4_crash_consistent_billing_sigkill_replay_and_parity(seeded_db: dict[str, Any]) -> None:
+        """Verify real SIGKILL mid-batch replay, concurrent locks, and $0.00 drift across 15k events."""
+        _ = seeded_db
+        mid_cnt = asyncio.run(spawn_and_sigkill_reconciler(ENV_DIR))
+        assert mid_cnt >= 8, "Reconciler did not commit progress before crash check"
+    
+>       asyncio.run(finish_and_stress_billing_replay())
+
+/tests/test_outputs.py:159: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+/usr/local/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+/usr/local/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    async def finish_and_stress_billing_replay() -> None:
+        """Run concurrent tenant locks, full reconciliation, checkpoint rewind, and replay."""
+        pool = TenantPool()
+        await pool.start()
+        try:
+            rec = BillingReconciler(pool)
+            await asyncio.gather(*(rec.reconcile_tenant("tnt_0012", batch_size=75) for _ in range(4)))
+            res1 = await rec.reconcile_all(batch_size=100)
+            assert res1.total_drift_cents == 0
+>           assert res1.negative_balance_tenants == []
+E           AssertionError
+
+/tests/storm_billing_helpers.py:104: AssertionError
+____________ test_m4_gated_quarantine_restore_409_to_200_lifecycle _____________
+
+seeded_db = {'dataset_sha256': '62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0', 'noisy_storm_events': 10000, 'orphaned_holds': 8, 'seed': 516989, ...}
+
+    def test_m4_gated_quarantine_restore_409_to_200_lifecycle(seeded_db: dict[str, Any]) -> None:
+        """Verify POST /recover enforces RLS + DLQ + parity gates (409 until all pass, then 200)."""
+        _ = seeded_db
+        with live_server({"DISPATCH_AUTOSTART": "1", "DISPATCH_WORKERS": "16"}) as (url, _):
+            deadline = time.monotonic() + 7.0
+            while time.monotonic() < deadline:
+                st, body, _ = http_json(url, "GET", f"/api/v1/tenants/{NOISY_TENANT_ID}")
+                if st == 200 and body["status"] == "quarantined":
+                    break
+                time.sleep(0.05)
+    
+            st_404, _, _ = http_json(url, "POST", "/api/v1/admin/tenants/tnt_unknown/recover")
+            assert st_404 == 404
+    
+            st_1, body_1, _ = http_json(url, "POST", f"/api/v1/admin/tenants/{NOISY_TENANT_ID}/recover")
+>           assert st_1 == 409, f"Expected 409 before DLQ drain & reconcile, got {st_1}: {body_1}"
+E           AssertionError: Expected 409 before DLQ drain & reconcile, got 200: {'tenant_id': 'tnt_0007', 'status': 'active', 'recovered': True, 'failed_gates': [], 'gates': {'rls_isolated': True, 'dlq_drained': True, 'quota_parity': True, 'rls_details': {'unchecked': True}, 'dlq_pending_count': 0, 'billing_drift_cents': 0, 'unreconciled_events': 0, 'orphaned_holds': 0}}
+E           assert 200 == 409
+
+/tests/test_outputs.py:185: AssertionError
+=========================== short test summary info ============================
+FAILED ../tests/test_outputs.py::test_m2_force_rls_2400_concurrent_probes_and_pool_hygiene
+FAILED ../tests/test_outputs.py::test_m3_fair_dispatch_slo_weighted_share_and_lossless_dlq
+FAILED ../tests/test_outputs.py::test_m4_crash_consistent_billing_sigkill_replay_and_parity
+FAILED ../tests/test_outputs.py::test_m4_gated_quarantine_restore_409_to_200_lifecycle
+========================= 4 failed, 1 passed in 47.86s =========================

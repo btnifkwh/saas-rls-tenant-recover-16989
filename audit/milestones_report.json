@@ -1,0 +1,98 @@
+{
+  "acyclic": true,
+  "checkpoints": {
+    "m1": {
+      "checkpoint_dir": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m1",
+      "exists": true,
+      "script": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m1/verify.sh"
+    },
+    "m2": {
+      "checkpoint_dir": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m2",
+      "exists": true,
+      "script": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m2/verify.sh"
+    },
+    "m3": {
+      "checkpoint_dir": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m3",
+      "exists": true,
+      "script": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m3/verify.sh"
+    },
+    "m4": {
+      "checkpoint_dir": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m4",
+      "exists": true,
+      "script": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m4/verify.sh"
+    }
+  },
+  "cycle_nodes": [],
+  "dag_path": "/root/wave2_builds/saas_rls_tenant_recover_16989/milestones/DAG.json",
+  "errors": [],
+  "milestone_count": 4,
+  "replay_executed": true,
+  "replay_results": {
+    "m1": {
+      "duration_ms": 5461.37,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m1/verify.sh",
+      "stderr_tail": " Container ch16989-db-1 Running \n Container ch16989-db-1 Waiting \n Container ch16989-db-1 Healthy \n Container ch16989-db-1 Running \n Container ch16989-db-1 Waiting \n Container ch16989-db-1 Healthy \n Container ch16989-grader-run-cdd9dd046230 Creating \n Container ch16989-grader-run-cdd9dd046230 Created \n",
+      "stdout_tail": ".                                                                        [100%]\n1 passed, 4 deselected in 1.94s\nM1 boundary check OK: seed=516989 deterministic + pooled RLS bleed reproduced\n"
+    },
+    "m2": {
+      "duration_ms": 9581.66,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m2/verify.sh",
+      "stderr_tail": " Container ch16989-db-1 Running \n Container ch16989-db-1 Waiting \n Container ch16989-db-1 Healthy \n Container ch16989-db-1 Running \n Container ch16989-db-1 Waiting \n Container ch16989-db-1 Healthy \n Container ch16989-grader-run-250a515cfa5d Creating \n Container ch16989-grader-run-250a515cfa5d Created \n",
+      "stdout_tail": "..                                                                       [100%]\n2 passed, 3 deselected in 6.94s\n"
+    },
+    "m3": {
+      "duration_ms": 18960.02,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m3/verify.sh",
+      "stderr_tail": " Container ch16989-db-1 Running \n Container ch16989-db-1 Waiting \n Container ch16989-db-1 Healthy \n Container ch16989-db-1 Running \n Container ch16989-db-1 Waiting \n Container ch16989-db-1 Healthy \n Container ch16989-grader-run-a90c5d65436c Creating \n Container ch16989-grader-run-a90c5d65436c Created \n",
+      "stdout_tail": "...                                                                      [100%]\n3 passed, 2 deselected in 16.18s\n"
+    },
+    "m4": {
+      "duration_ms": 33409.47,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/root/wave2_builds/saas_rls_tenant_recover_16989/checkpoints/m4/verify.sh",
+      "stderr_tail": " Container ch16989-db-1 Running \n Container ch16989-db-1 Waiting \n Container ch16989-db-1 Healthy \n Container ch16989-db-1 Running \n Container ch16989-db-1 Waiting \n Container ch16989-db-1 Healthy \n Container ch16989-grader-run-683660e1a0b2 Creating \n Container ch16989-grader-run-683660e1a0b2 Created \n",
+      "stdout_tail": ".....                                                                    [100%]\n5 passed in 29.19s\n"
+    }
+  },
+  "repo_root": "/root/wave2_builds/saas_rls_tenant_recover_16989",
+  "status": "PASS",
+  "topological_order": [
+    "m1",
+    "m2",
+    "m3",
+    "m4"
+  ],
+  "trace": {
+    "errors": [],
+    "path": "/root/wave2_builds/saas_rls_tenant_recover_16989/milestones/trace.jsonl",
+    "summary": {
+      "event_count": 8,
+      "milestones_covered": [
+        "m1",
+        "m2",
+        "m3",
+        "m4"
+      ],
+      "milestones_uncovered": [],
+      "per_milestone_events": {
+        "m1": 2,
+        "m2": 2,
+        "m3": 2,
+        "m4": 2
+      },
+      "total_input_tokens": 40490,
+      "total_output_tokens": 20110,
+      "total_wait_ms": 14907.9
+    },
+    "valid": true,
+    "warnings": []
+  },
+  "warnings": []
+}

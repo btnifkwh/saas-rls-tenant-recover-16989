@@ -1,0 +1,281 @@
+{
+  "mutants": [
+    {
+      "description": "Removes FORCE ROW LEVEL SECURITY on webhook_events.",
+      "diff": "--- a/db/schema.sql\n+++ b/db/schema.sql\n@@ -131,3 +131,3 @@\n \n-ALTER TABLE webhook_events FORCE ROW LEVEL SECURITY;\n+-- mutant: removed FORCE RLS on webhook_events\n ALTER TABLE dlq_entries FORCE ROW LEVEL SECURITY;",
+      "duration_ms": 5473.64,
+      "evidence_line": "/tests/test_outputs.py:48: AssertionError: FORCE ROW LEVEL SECURITY missing on webhook_events",
+      "exit_code": 1,
+      "file": "db/schema.sql",
+      "module": "m2_rls",
+      "mutant_id": "M2_01_drop_force_rls_webhooks",
+      "status": "KILLED"
+    },
+    {
+      "description": "Removes FORCE ROW LEVEL SECURITY on usage_events.",
+      "diff": "--- a/db/schema.sql\n+++ b/db/schema.sql\n@@ -133,3 +133,3 @@\n ALTER TABLE dlq_entries FORCE ROW LEVEL SECURITY;\n-ALTER TABLE usage_events FORCE ROW LEVEL SECURITY;\n+-- mutant: removed FORCE RLS on usage_events\n ALTER TABLE billing_holds FORCE ROW LEVEL SECURITY;",
+      "duration_ms": 5363.31,
+      "evidence_line": "/tests/test_outputs.py:48: AssertionError: FORCE ROW LEVEL SECURITY missing on usage_events",
+      "exit_code": 1,
+      "file": "db/schema.sql",
+      "module": "m2_rls",
+      "mutant_id": "M2_02_drop_force_rls_usage",
+      "status": "KILLED"
+    },
+    {
+      "description": "Removes FORCE ROW LEVEL SECURITY on billing_ledger.",
+      "diff": "--- a/db/schema.sql\n+++ b/db/schema.sql\n@@ -135,3 +135,3 @@\n ALTER TABLE billing_holds FORCE ROW LEVEL SECURITY;\n-ALTER TABLE billing_ledger FORCE ROW LEVEL SECURITY;\n+-- mutant: removed FORCE RLS on billing_ledger\n ALTER TABLE reconcile_checkpoints FORCE ROW LEVEL SECURITY;",
+      "duration_ms": 6804.6,
+      "evidence_line": "/tests/test_outputs.py:48: AssertionError: FORCE ROW LEVEL SECURITY missing on billing_ledger",
+      "exit_code": 1,
+      "file": "db/schema.sql",
+      "module": "m2_rls",
+      "mutant_id": "M2_03_drop_force_rls_ledger",
+      "status": "KILLED"
+    },
+    {
+      "description": "Reverts set_config(..., true) to session-level false causing pool bleed.",
+      "diff": "--- a/app/tenant_pool.py\n+++ b/app/tenant_pool.py\n@@ -57,3 +57,3 @@\n             async with conn.transaction():\n-                await conn.execute(\"SELECT set_config('app.tenant_id', $1, true)\", tenant_id)\n+                await conn.execute(\"SELECT set_config('app.tenant_id', $1, false)\", tenant_id)\n                 yield conn",
+      "duration_ms": 11329.77,
+      "evidence_line": "/tests/test_outputs.py:99: AssertionError: Session-level GUC leaked without pool RESET: {'leaked_tenant_setting': 'tnt_0001', 'visible_webhooks_without_context': 31, 'clean': False}",
+      "exit_code": 1,
+      "file": "app/tenant_pool.py",
+      "module": "m2_rls",
+      "mutant_id": "M2_04_session_set_config_bleed",
+      "status": "KILLED"
+    },
+    {
+      "description": "Omits setting app.tenant_id inside tenant_transaction.",
+      "diff": "--- a/app/tenant_pool.py\n+++ b/app/tenant_pool.py\n@@ -57,3 +57,3 @@\n             async with conn.transaction():\n-                await conn.execute(\"SELECT set_config('app.tenant_id', $1, true)\", tenant_id)\n+                pass\n                 yield conn",
+      "duration_ms": 8846.61,
+      "evidence_line": "/tests/test_outputs.py:75: AssertionError: Unexpected empty tenant reads: 2400",
+      "exit_code": 1,
+      "file": "app/tenant_pool.py",
+      "module": "m2_rls",
+      "mutant_id": "M2_05_skip_tenant_context_setting",
+      "status": "KILLED"
+    },
+    {
+      "description": "Pins RLS tenant context to a single fixed tenant ID.",
+      "diff": "--- a/app/tenant_pool.py\n+++ b/app/tenant_pool.py\n@@ -57,3 +57,3 @@\n             async with conn.transaction():\n-                await conn.execute(\"SELECT set_config('app.tenant_id', $1, true)\", tenant_id)\n+                await conn.execute(\"SELECT set_config('app.tenant_id', $1, true)\", \"tnt_0001\")\n                 yield conn",
+      "duration_ms": 7467.07,
+      "evidence_line": "/tests/test_outputs.py:74: AssertionError: Detected 23400 cross-tenant RLS leaks across 2,400 probes",
+      "exit_code": 1,
+      "file": "app/tenant_pool.py",
+      "module": "m2_rls",
+      "mutant_id": "M2_06_hardcode_single_tenant_context",
+      "status": "KILLED"
+    },
+    {
+      "description": "Ignores tenant tier_weight and caps every tenant to 1 slot.",
+      "diff": "--- a/app/fair_scheduler.py\n+++ b/app/fair_scheduler.py\n@@ -78,3 +78,3 @@\n     def slots_for_tenant(self, tenant_id: str, weight: int, now: float) -> int:\n-        return self._get_bucket(tenant_id, weight, now).available_slots(weight)\n+        return min(1, self._get_bucket(tenant_id, 1, now).available_slots(1))\n ",
+      "duration_ms": 11226.6,
+      "evidence_line": "/tests/test_outputs.py:129: AssertionError: Healthy peer p95 368.95ms exceeded 120ms SLO",
+      "exit_code": 1,
+      "file": "app/fair_scheduler.py",
+      "module": "m3_dispatch",
+      "mutant_id": "M3_01_unweighted_equal_slots",
+      "status": "KILLED"
+    },
+    {
+      "description": "Raises retry cap to 9999 so failing storm events never dead-letter.",
+      "diff": "--- a/app/dispatch_worker.py\n+++ b/app/dispatch_worker.py\n@@ -146,3 +146,3 @@\n             new_retry = int(job[\"retry_count\"]) + 1\n-            if new_retry < self.settings.dispatch_max_retries:\n+            if new_retry < 9999:\n                 await conn.execute(",
+      "duration_ms": 10384.34,
+      "evidence_line": "/tests/test_outputs.py:129: AssertionError: Healthy peer p95 437.25ms exceeded 120ms SLO",
+      "exit_code": 1,
+      "file": "app/dispatch_worker.py",
+      "module": "m3_dispatch",
+      "mutant_id": "M3_02_unbounded_retry_cap",
+      "status": "KILLED"
+    },
+    {
+      "description": "Raises quarantine DLQ threshold to 999999 so storm never quarantines.",
+      "diff": "--- a/app/dispatch_worker.py\n+++ b/app/dispatch_worker.py\n@@ -166,3 +166,3 @@\n             ) or 0)\n-        if dlq_pending >= self.settings.quarantine_dlq_threshold:\n+        if dlq_pending >= 999_999:\n             self._schedule_quarantine(tid)",
+      "duration_ms": 9183.11,
+      "evidence_line": "/tests/test_outputs.py:129: AssertionError: Healthy peer p95 422.08ms exceeded 120ms SLO",
+      "exit_code": 1,
+      "file": "app/dispatch_worker.py",
+      "module": "m3_dispatch",
+      "mutant_id": "M3_03_skip_dlq_threshold",
+      "status": "KILLED"
+    },
+    {
+      "description": "Skips bulk-routing remaining storm events into dlq_entries on quarantine.",
+      "diff": "--- a/app/dispatch_worker.py\n+++ b/app/dispatch_worker.py\n@@ -104,5 +104,3 @@\n                     moved = int(\n-                        await conn.fetchval(\n-                            SQL_BULK_QUARANTINE_DLQ, self.settings.dispatch_max_retries\n-                        )\n+                        0\n                         or 0",
+      "duration_ms": 15932.54,
+      "evidence_line": "/tests/test_outputs.py:129: AssertionError: Healthy peer p95 369.27ms exceeded 120ms SLO",
+      "exit_code": 1,
+      "file": "app/dispatch_worker.py",
+      "module": "m3_dispatch",
+      "mutant_id": "M3_04_skip_bulk_quarantine_dlq",
+      "status": "KILLED"
+    },
+    {
+      "description": "Leaves noisy tenant status='active' instead of marking quarantined.",
+      "diff": "--- a/app/dispatch_worker.py\n+++ b/app/dispatch_worker.py\n@@ -114,3 +114,3 @@\n                 await conn.execute(\n-                    \"UPDATE tenants SET status = 'quarantined', \"\n+                    \"UPDATE tenants SET status = 'active', \"\n                     \"quarantine_reason = 'retry_storm_dlq_threshold', updated_at = NOW() \"",
+      "duration_ms": 12199.59,
+      "evidence_line": "/tests/test_outputs.py:129: AssertionError: Healthy peer p95 408.71ms exceeded 120ms SLO",
+      "exit_code": 1,
+      "file": "app/dispatch_worker.py",
+      "module": "m3_dispatch",
+      "mutant_id": "M3_05_skip_quarantine_status_update",
+      "status": "KILLED"
+    },
+    {
+      "description": "Inverts tier weight calculation so starter out-schedules enterprise.",
+      "diff": "--- a/app/fair_scheduler.py\n+++ b/app/fair_scheduler.py\n@@ -50,3 +50,3 @@\n     def available_slots(self, weight: int) -> int:\n-        return min(int(self.tokens), weight)\n+        return max(1, 5 - weight)\n ",
+      "duration_ms": 12710.32,
+      "evidence_line": "/tests/test_outputs.py:129: AssertionError: Healthy peer p95 639.71ms exceeded 120ms SLO",
+      "exit_code": 1,
+      "file": "app/fair_scheduler.py",
+      "module": "m3_dispatch",
+      "mutant_id": "M3_06_invert_tier_weights",
+      "status": "KILLED"
+    },
+    {
+      "description": "Skips releasing pre-crash orphaned downgrade holds.",
+      "diff": "--- a/app/billing_reconciler.py\n+++ b/app/billing_reconciler.py\n@@ -83,3 +83,3 @@\n         size = batch_size or self.settings.reconcile_batch_size\n-        orphans_released = await self._release_orphaned_holds(tenant_id)\n+        orphans_released = 0\n         total_applied = 0",
+      "duration_ms": 11447.6,
+      "evidence_line": "/tests/test_outputs.py:161: AssertionError: Billing drift detected: [{'tenant_id': 'tnt_0007', 'actual': 2140, 'expected_usage': 29640, 'expected_ledger': 2140}, {'tenant_id': 'tnt_0012', 'actual': 49735, 'expected_usage': 77235, 'expected_",
+      "exit_code": 1,
+      "file": "app/billing_reconciler.py",
+      "module": "m4_billing",
+      "mutant_id": "M4_01_skip_orphan_hold_release",
+      "status": "KILLED"
+    },
+    {
+      "description": "Credits meter_charge instead of debiting it.",
+      "diff": "--- a/app/billing_sql.py\n+++ b/app/billing_sql.py\n@@ -9,3 +9,3 @@\n     if event_type in (\"meter_charge\", \"plan_downgrade_hold\"):\n-        return -int(amount_cents)\n+        return int(amount_cents)\n     if event_type in (\"hold_release\", \"credit_adjustment\"):",
+      "duration_ms": 10211.46,
+      "evidence_line": "/tests/test_outputs.py:161: AssertionError: Billing drift detected: [{'tenant_id': 'tnt_0001', 'actual': 216830, 'expected_usage': 161370, 'expected_ledger': 216830}, {'tenant_id': 'tnt_0002', 'actual': 214935, 'expected_usage': 161665, 'ex",
+      "exit_code": 1,
+      "file": "app/billing_sql.py",
+      "module": "m4_billing",
+      "mutant_id": "M4_02_invert_meter_charge_sign",
+      "status": "KILLED"
+    },
+    {
+      "description": "Varies idempotency_key by cursor so checkpoint rewind double-charges.",
+      "diff": "--- a/app/billing_reconciler.py\n+++ b/app/billing_reconciler.py\n@@ -122,3 +122,3 @@\n                         \"tenant_id\": tenant_id,\n-                        \"idempotency_key\": f\"evt:{ev['event_id']}\",\n+                        \"idempotency_key\": f\"evt:{ev['event_id']}:{cursor}\",\n                         \"entry_type\": ev[\"event_type\"],",
+      "duration_ms": 11085.47,
+      "evidence_line": "/tests/test_outputs.py:161: AssertionError: Billing drift detected: [{'tenant_id': 'tnt_0019', 'actual': 59980, 'expected_usage': 76795, 'expected_ledger': 59980}]",
+      "exit_code": 1,
+      "file": "app/billing_reconciler.py",
+      "module": "m4_billing",
+      "mutant_id": "M4_03_non_idempotent_key_on_replay",
+      "status": "KILLED"
+    },
+    {
+      "description": "Leaves downgrade_pending=TRUE after reconciling all usage events.",
+      "diff": "--- a/app/billing_reconciler.py\n+++ b/app/billing_reconciler.py\n@@ -74,3 +74,3 @@\n         if open_orphans == 0:\n-            await conn.execute(SQL_FINALIZE_DOWNGRADE, tenant_id)  # type: ignore[attr-defined]\n+            pass  # type: ignore[attr-defined]\n ",
+      "duration_ms": 11256.72,
+      "evidence_line": "/tests/test_outputs.py:166: AssertionError: Pending downgrades: ['tnt_0007', 'tnt_0012', 'tnt_0019', 'tnt_0025']",
+      "exit_code": 1,
+      "file": "app/billing_reconciler.py",
+      "module": "m4_billing",
+      "mutant_id": "M4_04_skip_downgrade_finalization",
+      "status": "KILLED"
+    },
+    {
+      "description": "Fails to mark in-stream billing_holds as released on hold_release.",
+      "diff": "--- a/app/billing_reconciler.py\n+++ b/app/billing_reconciler.py\n@@ -140,3 +140,3 @@\n                     elif ev[\"event_type\"] == \"hold_release\" and hold_ref:\n-                        await conn.execute(SQL_RELEASE_HOLD, hold_ref)\n+                        pass\n ",
+      "duration_ms": 10251.73,
+      "evidence_line": "/tests/test_outputs.py:164: AssertionError: Open holds remain: 440",
+      "exit_code": 1,
+      "file": "app/billing_reconciler.py",
+      "module": "m4_billing",
+      "mutant_id": "M4_05_skip_stream_hold_release",
+      "status": "KILLED"
+    },
+    {
+      "description": "Leaves usage_events.reconciled=FALSE after ledger insertion.",
+      "diff": "--- a/app/billing_reconciler.py\n+++ b/app/billing_reconciler.py\n@@ -143,3 +143,3 @@\n                 await conn.execute(\n-                    \"UPDATE usage_events SET reconciled = TRUE WHERE seq_no > $1 AND seq_no <= $2\",\n+                    \"UPDATE usage_events SET reconciled = FALSE WHERE seq_no > $1 AND seq_no <= $2\",\n                     cursor,",
+      "duration_ms": 11283.3,
+      "evidence_line": "/tests/test_outputs.py:162: AssertionError: Unreconciled events: 15000",
+      "exit_code": 1,
+      "file": "app/billing_reconciler.py",
+      "module": "m4_billing",
+      "mutant_id": "M4_06_skip_mark_events_reconciled",
+      "status": "KILLED"
+    },
+    {
+      "description": "Hardcodes dlq_drained=True even when DLQ rows remain pending.",
+      "diff": "--- a/app/recovery_gates.py\n+++ b/app/recovery_gates.py\n@@ -79,3 +79,3 @@\n     rls_isolated = bool(catalog[\"all_enforced\"] and cross_leaks == 0 and hygiene[\"clean\"])\n-    dlq_drained = dlq_pending == 0\n+    dlq_drained = True\n ",
+      "duration_ms": 14839.8,
+      "evidence_line": "/tests/test_outputs.py:187: AssertionError: assert 'dlq_drained' in ['quota_parity']",
+      "exit_code": 1,
+      "file": "app/recovery_gates.py",
+      "module": "m4_recovery",
+      "mutant_id": "M4_07_bypass_dlq_gate",
+      "status": "KILLED"
+    },
+    {
+      "description": "Ignores billing drift and unreconciled events in quota_parity gate.",
+      "diff": "--- a/app/recovery_gates.py\n+++ b/app/recovery_gates.py\n@@ -92,3 +92,3 @@\n         and actual >= 0\n-        and drift_cents == 0\n+        or True\n     )",
+      "duration_ms": 17553.67,
+      "evidence_line": "/tests/test_outputs.py:188: AssertionError: assert 'quota_parity' in ['dlq_drained']",
+      "exit_code": 1,
+      "file": "app/recovery_gates.py",
+      "module": "m4_recovery",
+      "mutant_id": "M4_08_bypass_quota_parity_gate",
+      "status": "KILLED"
+    },
+    {
+      "description": "Hardcodes rls_isolated=True even when FORCE RLS is disabled.",
+      "diff": "--- a/app/recovery_gates.py\n+++ b/app/recovery_gates.py\n@@ -78,3 +78,3 @@\n     cross_leaks = wh_leaks + ue_leaks\n-    rls_isolated = bool(catalog[\"all_enforced\"] and cross_leaks == 0 and hygiene[\"clean\"])\n+    rls_isolated = True\n     dlq_drained = dlq_pending == 0",
+      "duration_ms": 14429.2,
+      "evidence_line": "/tests/test_anti_cheat.py:95: AssertionError: Recovery must fail closed when FORCE RLS is disabled: {'tenant_id': 'tnt_0001', 'status': 'active', 'recovered': True, 'failed_gates': [], 'gates': {'rls_isolated': True, 'dlq_drained': True, 'q",
+      "exit_code": 1,
+      "file": "app/recovery_gates.py",
+      "module": "m4_recovery",
+      "mutant_id": "M4_09_bypass_rls_gate",
+      "status": "KILLED"
+    },
+    {
+      "description": "Returns HTTP 200 instead of 409 Conflict when safety gates fail.",
+      "diff": "--- a/app/recovery_api.py\n+++ b/app/recovery_api.py\n@@ -174,3 +174,3 @@\n         )\n-        return JSONResponse(status_code=409, content=resp.model_dump())\n+        return JSONResponse(status_code=200, content=resp.model_dump())\n ",
+      "duration_ms": 16312.83,
+      "evidence_line": "/tests/test_outputs.py:185: AssertionError: Expected 409 before DLQ drain & reconcile, got 200: {'tenant_id': 'tnt_0007', 'status': 'quarantined', 'recovered': False, 'failed_gates': ['dlq_drained', 'quota_parity'], 'gates': {'rls_isolated'",
+      "exit_code": 1,
+      "file": "app/recovery_api.py",
+      "module": "m4_recovery",
+      "mutant_id": "M4_10_return_200_on_failed_gates",
+      "status": "KILLED"
+    },
+    {
+      "description": "Returns 200 without updating tenants.status back to active.",
+      "diff": "--- a/app/recovery_api.py\n+++ b/app/recovery_api.py\n@@ -180,3 +180,3 @@\n             UPDATE tenants\n-            SET status = 'active', quarantine_reason = NULL, updated_at = NOW()\n+            SET quarantine_reason = NULL, updated_at = NOW()\n             WHERE tenant_id = $1",
+      "duration_ms": 20397.29,
+      "evidence_line": "/tests/test_outputs.py:215: AssertionError: assert (200 == 200 and 'quarantined' == 'active'",
+      "exit_code": 1,
+      "file": "app/recovery_api.py",
+      "module": "m4_recovery",
+      "mutant_id": "M4_11_skip_tenant_reactivation",
+      "status": "KILLED"
+    },
+    {
+      "description": "Fails to stamp drained_at during POST /dlq/drain.",
+      "diff": "--- a/app/recovery_api.py\n+++ b/app/recovery_api.py\n@@ -128,3 +128,3 @@\n             UPDATE dlq_entries\n-            SET drained_at = NOW(), drain_disposition = 'archived_acknowledged'\n+            SET drain_disposition = 'archived_acknowledged'\n             WHERE tenant_id = $1 AND drained_at IS NULL",
+      "duration_ms": 10416.46,
+      "evidence_line": "FAILED ../tests/test_outputs.py::test_m4_gated_quarantine_restore_409_to_200_lifecycle",
+      "exit_code": 1,
+      "file": "app/recovery_api.py",
+      "module": "m4_recovery",
+      "mutant_id": "M4_12_skip_dlq_drain_timestamp",
+      "status": "KILLED"
+    }
+  ],
+  "schema_version": "1.0",
+  "status": "PASS",
+  "summary": {
+    "budget_seconds": 120.0,
+    "elapsed_seconds": 98.23,
+    "kill_rate": 1.0,
+    "killed": 24,
+    "min_kill_rate": 0.9,
+    "survived": 0,
+    "total_mutants": 24,
+    "workers": 3
+  },
+  "task_id": "saas_rls_tenant_recover_16989"
+}

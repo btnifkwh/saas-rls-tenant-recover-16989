@@ -1,0 +1,14 @@
+{
+  "identical_across_builds": true,
+  "identical_across_runs": true,
+  "noisy_storm_events": 10000,
+  "orphaned_holds": 8,
+  "prior_build_sha256": "62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0",
+  "run1_sha256": "62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0",
+  "run2_sha256": "62d766a34575bacac2803d1e5c394c53edb17da53571a006c9400c5f821e70c0",
+  "seed": 516989,
+  "status": "PASS",
+  "tenants": 40,
+  "usage_events": 15000,
+  "webhook_events": 11200
+}

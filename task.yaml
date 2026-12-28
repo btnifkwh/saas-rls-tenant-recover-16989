@@ -1,0 +1,45 @@
+id: saas_rls_tenant_recover_16989
+name: Multi-Tenant SaaS RLS Isolation, Fair Dispatch, Billing Replay & Quarantine Recovery Lab
+category: backend
+track: B4-saas-multi-tenant-fault-diagnosis-recovery
+difficulty: expert
+language: python
+runtime:
+  python: "3.12"
+  database: "postgres:16-alpine"
+  cpus: 2
+  memory_gb: 1.5
+  offline: true
+  network_policy: internal_bridge_only
+seed: 516989
+dataset:
+  tenants: 40
+  usage_events: 15000
+  webhook_events: 11200
+  noisy_storm_events: 10000
+  orphaned_holds: 8
+slos:
+  rls_force_enabled_tables: 6
+  rls_probes: 2400
+  rls_cross_tenant_leaks_max: 0
+  healthy_webhook_p95_ms_max: 120.0
+  dlq_dropped_events_max: 0
+  billing_drift_cents_max: 0
+  negative_balance_tenants_max: 0
+  quarantine_restore_gate_status_blocked: 409
+  quarantine_restore_gate_status_ready: 200
+milestones:
+  dag: milestones/DAG.json
+  trace: milestones/trace.jsonl
+  checkpoints_dir: checkpoints
+evaluation:
+  instruction: instruction.md
+  solution: solution/solve.sh
+  patch: solution/reference.patch
+  alt_patch: solution/alt_impl.patch
+  tests:
+    - tests/test_outputs.py
+    - tests/test_anti_cheat.py
+  verify_all: audit/verify_all.sh
+license: MIT
+author: KestrelSystems <kestrelsystems@users.noreply.local>

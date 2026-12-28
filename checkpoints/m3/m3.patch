@@ -1,0 +1,519 @@
+diff --git a/environment/app/dispatch_worker.py b/environment/app/dispatch_worker.py
+index bde02b6..81e163b 100644
+--- a/environment/app/dispatch_worker.py
++++ b/environment/app/dispatch_worker.py
+@@ -1,123 +1,250 @@
+ # SPDX-License-Identifier: MIT
+-"""Webhook dispatch worker (M1 baseline: naive FIFO queue starved by noisy neighbor)."""
++"""Fair multi-tenant webhook dispatch worker with weighted token buckets and DLQ quarantine."""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
++import time
+ from datetime import UTC, datetime
++from typing import Any
+ 
+ from app.config import Settings
++from app.fair_scheduler import SQL_BULK_QUARANTINE_DLQ, FairScheduler
+ from app.models import DispatchStats
+ from app.tenant_pool import TenantPool
+-from app.webhook_sink import OfflineWebhookSink
++from app.webhook_sink import DeliveryOutcome, OfflineWebhookSink
+ 
+ 
+ class DispatchWorker:
+-    """BASELINE BUG: global FIFO dispatch with unbounded retries and zero fairness/DLQ."""
++    """Weighted token-bucket fair dispatcher with retry caps and lossless DLQ quarantine."""
+ 
+     def __init__(
+-        self,
+-        pool: TenantPool,
+-        sink: OfflineWebhookSink,
+-        settings: Settings | None = None,
++        self, pool: TenantPool, sink: OfflineWebhookSink, settings: Settings | None = None
+     ) -> None:
+         self.pool = pool
+         self.sink = sink
+         self.settings = settings or pool.settings
++        self.scheduler = FairScheduler(self.settings.token_refill_per_sec)
+         self._task: asyncio.Task[None] | None = None
+-        self._stop_event = asyncio.Event()
+-        self.delivered_count = 0
+-        self.retried_count = 0
+-        self.dead_lettered_count = 0
++        self._stop_event, self._wake_event = asyncio.Event(), asyncio.Event()
++        self._cycle_lock = asyncio.Lock()
++        self._quarantining: set[str] = set()
++        self._quarantine_tasks: set[asyncio.Task[None]] = set()
++        self._dirty_tenants: set[str] | None = None
++        self._dirty_gen: dict[str, int] = {}
++        self._last_full_scan = self._last_peer_enqueue = 0.0
++        self._retry_after: dict[str, float] = {}
++        self._active_cache: tuple[float, list[dict[str, Any]]] | None = None
++        self.delivered_count = self.retried_count = self.dead_lettered_count = 0
+         self.quarantined_tenants: set[str] = set()
+         self.per_tenant_delivered: dict[str, int] = {}
+ 
++    def notify_queued(self, tenant_id: str) -> None:
++        """Wake dispatcher immediately when a tenant enqueues a fresh webhook."""
++        if tenant_id not in self._quarantining:
++            self._last_peer_enqueue = time.monotonic()
++        self._dirty_gen[tenant_id] = self._dirty_gen.get(tenant_id, 0) + 1
++        if self._dirty_tenants is not None:
++            self._dirty_tenants.add(tenant_id)
++        self._wake_event.set()
++
+     async def start(self) -> None:
+         if self._task is None or self._task.done():
+             self._stop_event.clear()
++            await self.run_cycle(max_events=4)
+             self._task = asyncio.create_task(self._background_loop())
+ 
+     async def stop(self) -> None:
+         self._stop_event.set()
++        self._wake_event.set()
+         if self._task is not None:
+             self._task.cancel()
+-            try:
+-                await self._task
+-            except asyncio.CancelledError:
+-                pass
++            await asyncio.gather(self._task, return_exceptions=True)
+             self._task = None
+-
+-    def notify_queued(self, tenant_id: str) -> None:
+-        """Hint hook for newly enqueued webhooks."""
+-        _ = tenant_id
++        for t in list(self._quarantine_tasks):
++            t.cancel()
++        if self._quarantine_tasks:
++            await asyncio.gather(*self._quarantine_tasks, return_exceptions=True)
++            self._quarantine_tasks.clear()
+ 
+     async def _background_loop(self) -> None:
+         while not self._stop_event.is_set():
+-            stats = await self.run_cycle(max_events=25)
+-            if stats.delivered == 0 and stats.retried == 0 and stats.dead_lettered == 0:
+-                await asyncio.sleep(0.01)
+-
+-    async def run_cycle(self, max_events: int = 50) -> DispatchStats:
+-        """Process queued webhooks in naive global FIFO order without per-tenant fairness."""
+-        delivered = 0
+-        retried = 0
+-        dead_lettered = 0
+-        per_tenant: dict[str, int] = {}
+-
+-        async with self.pool.directory_connection() as conn:
+-            url_rows = await conn.fetch(
+-                "SELECT tenant_id, webhook_url FROM tenants WHERE status = 'active'"
++            self._wake_event.clear()
++            stats = await self.run_cycle(max_events=80)
++            if not (stats.delivered or stats.retried or stats.dead_lettered):
++                try:
++                    await asyncio.wait_for(self._wake_event.wait(), timeout=0.004)
++                    await asyncio.sleep(0.003)
++                except TimeoutError:
++                    pass
++
++    async def _fetch_tenant_jobs(self, tenant_id: str, limit: int) -> list[dict[str, Any]]:
++        if limit <= 0:
++            return []
++        async with self.pool.tenant_transaction(tenant_id) as conn:
++            rows = await conn.fetch(
++                "SELECT id, event_id, tenant_id, payload_hash, retry_count FROM webhook_events "
++                "WHERE tenant_id = $1 AND status = 'queued' "
++                "ORDER BY created_at ASC, id ASC LIMIT $2",
++                tenant_id, limit,
++            )
++        return [dict(r) for r in rows]
++
++    async def _quarantine_tenant_async(self, tenant_id: str) -> None:
++        """Drain storm rows to dlq_entries in small chunks, yielding to healthy peers."""
++        try:
++            defer_until = time.monotonic() + 1.5
++            while True:
++                while time.monotonic() < defer_until and (
++                    (time.monotonic() - self._last_peer_enqueue) < 0.08
++                    or any(t != tenant_id for t in (self._dirty_tenants or ()))
++                ):
++                    await asyncio.sleep(0.025)
++                async with self.pool.tenant_transaction(tenant_id) as conn:
++                    moved = int(
++                        await conn.fetchval(
++                            SQL_BULK_QUARANTINE_DLQ, self.settings.dispatch_max_retries
++                        )
++                        or 0
++                    )
++                if moved == 0:
++                    break
++                await asyncio.sleep(0.012)
++            async with self.pool.directory_connection() as conn:
++                await conn.execute(
++                    "UPDATE tenants SET status = 'quarantined', "
++                    "quarantine_reason = 'retry_storm_dlq_threshold', updated_at = NOW() "
++                    "WHERE tenant_id = $1",
++                    tenant_id,
++                )
++            self.quarantined_tenants.add(tenant_id)
++            self._active_cache = None
++        finally:
++            self._quarantining.discard(tenant_id)
++
++    def _schedule_quarantine(self, tenant_id: str) -> None:
++        if tenant_id in self._quarantining or tenant_id in self.quarantined_tenants:
++            return
++        self._quarantining.add(tenant_id)
++        task = asyncio.create_task(self._quarantine_tenant_async(tenant_id))
++        self._quarantine_tasks.add(task)
++        task.add_done_callback(self._quarantine_tasks.discard)
++
++    async def _persist_outcome(
++        self, job: dict[str, Any], outcome: DeliveryOutcome
++    ) -> tuple[str, bool]:
++        tid = job["tenant_id"]
++        async with self.pool.tenant_transaction(tid) as conn:
++            if outcome.ok:
++                await conn.execute(
++                    "UPDATE webhook_events SET status = 'delivered', "
++                    "delivered_at = $1, last_error = NULL WHERE id = $2",
++                    datetime.now(UTC), job["id"],
++                )
++                return "delivered", False
++            self._retry_after[tid] = time.monotonic() + 0.055
++            new_retry = int(job["retry_count"]) + 1
++            if new_retry < self.settings.dispatch_max_retries:
++                await conn.execute(
++                    "UPDATE webhook_events SET retry_count = $1, last_error = $2 WHERE id = $3",
++                    new_retry, outcome.error, job["id"],
++                )
++                return "retried", False
++
++            await conn.execute(
++                "UPDATE webhook_events SET status = 'dead_lettered', retry_count = $1, "
++                "last_error = $2 WHERE id = $3", new_retry, outcome.error, job["id"],
++            )
++            await conn.execute(
++                "INSERT INTO dlq_entries (event_id, tenant_id, payload_hash, attempts, error_code,"
++                " quarantined_at) VALUES ($1, $2, $3, $4, $5, NOW()) ON CONFLICT (event_id) DO "
++                "NOTHING", job["event_id"], tid, job["payload_hash"], new_retry,
++                outcome.error or "max_retries_exceeded",
+             )
+-            urls = {r["tenant_id"]: r["webhook_url"] for r in url_rows}
+-            jobs = await conn.fetch(
+-                """
+-                SELECT id, event_id, tenant_id, payload_hash, retry_count
+-                FROM webhook_events
+-                WHERE status = 'queued'
+-                ORDER BY created_at ASC, id ASC
+-                LIMIT $1
+-                """,
+-                max_events,
++            dlq_pending = int(await conn.fetchval(
++                "SELECT COUNT(*) FROM dlq_entries WHERE drained_at IS NULL"
++            ) or 0)
++        if dlq_pending >= self.settings.quarantine_dlq_threshold:
++            self._schedule_quarantine(tid)
++            return "dead_lettered", True
++        return "dead_lettered", False
++
++    async def run_cycle(self, max_events: int = 80) -> DispatchStats:
++        """Select weighted per-tenant jobs under RLS, deliver concurrently, quarantine storms."""
++        async with self._cycle_lock:
++            now = time.monotonic()
++            if self._active_cache is not None and (now - self._active_cache[0]) < 0.5:
++                active_rows = self._active_cache[1]
++            else:
++                async with self.pool.directory_connection() as conn:
++                    rows = await conn.fetch(
++                        "SELECT tenant_id, tier_weight, webhook_url FROM tenants "
++                        "WHERE status = 'active' ORDER BY tier_weight DESC, tenant_id ASC"
++                    )
++                active_rows = [dict(r) for r in rows]
++                self._active_cache = (now, active_rows)
++
++            full_scan = self._dirty_tenants is None or (now - self._last_full_scan) >= 5.0
++            if full_scan:
++                self._dirty_tenants = {r["tenant_id"] for r in active_rows}
++                self._last_full_scan = now
++
++            dirty = self._dirty_tenants
++            eligible = [
++                r for r in active_rows
++                if r["tenant_id"] not in self._quarantining
++                and now >= self._retry_after.get(r["tenant_id"], 0.0)
++                and (dirty is None or r["tenant_id"] in dirty)
++            ]
++            tenant_urls = {r["tenant_id"]: r["webhook_url"] for r in eligible}
++            fetch_sem = asyncio.Semaphore(8)
++
++            async def _pull(tid: str, weight: int) -> tuple[str, list[dict[str, Any]]]:
++                slots = self.scheduler.slots_for_tenant(tid, weight, now)
++                if slots <= 0:
++                    return tid, []
++                seen_gen = self._dirty_gen.get(tid, 0)
++                async with fetch_sem:
++                    jobs = await self._fetch_tenant_jobs(tid, slots)
++                if not jobs and self._dirty_tenants and self._dirty_gen.get(tid, 0) == seen_gen:
++                    self._dirty_tenants.discard(tid)
++                return tid, jobs
++
++            pulled = await asyncio.gather(
++                *(_pull(r["tenant_id"], int(r["tier_weight"])) for r in eligible)
+             )
++            queues = {tid: jobs for tid, jobs in pulled if jobs}
++            selected = self.scheduler.select_round(queues, tenant_urls, max_events)
+ 
+-        for job in jobs:
+-            tid = job["tenant_id"]
+-            url = urls.get(tid)
+-            if not url:
+-                continue
+-            outcome = await self.sink.deliver(url, tid, job["event_id"], job["payload_hash"])
+-            async with self.pool.tenant_transaction(tid) as conn:
+-                if outcome.ok:
+-                    await conn.execute(
+-                        """
+-                        UPDATE webhook_events
+-                        SET status = 'delivered', delivered_at = $1, last_error = NULL
+-                        WHERE id = $2
+-                        """,
+-                        datetime.now(UTC),
+-                        job["id"],
++            delivered, retried, dead_lettered = 0, 0, 0
++            per_tenant: dict[str, int] = {}
++            worker_sem = asyncio.Semaphore(self.settings.dispatch_workers)
++
++            async def _deliver_one(job: dict[str, Any], url: str) -> tuple[str, str, bool]:
++                async with worker_sem:
++                    outcome = await self.sink.deliver(
++                        url, job["tenant_id"], job["event_id"], job["payload_hash"]
+                     )
++                return job["tenant_id"], *(await self._persist_outcome(job, outcome))
++
++            outcomes = await asyncio.gather(*(_deliver_one(j, u) for j, u in selected))
++            for tid, kind, q_now in outcomes:
++                if kind == "delivered":
+                     delivered += 1
+                     self.delivered_count += 1
+                     per_tenant[tid] = per_tenant.get(tid, 0) + 1
+                     self.per_tenant_delivered[tid] = self.per_tenant_delivered.get(tid, 0) + 1
+-                else:
+-                    await conn.execute(
+-                        """
+-                        UPDATE webhook_events
+-                        SET retry_count = retry_count + 1, last_error = $1
+-                        WHERE id = $2
+-                        """,
+-                        outcome.error,
+-                        job["id"],
+-                    )
++                elif kind == "retried":
+                     retried += 1
+                     self.retried_count += 1
++                else:
++                    dead_lettered += 1
++                    self.dead_lettered_count += 1
++                if q_now:
++                    self.quarantined_tenants.add(tid)
+ 
+-        return DispatchStats(
+-            delivered=delivered,
+-            retried=retried,
+-            dead_lettered=dead_lettered,
+-            quarantined_tenants=sorted(self.quarantined_tenants),
+-            per_tenant_delivered=per_tenant,
+-        )
++            return DispatchStats(
++                delivered=delivered, retried=retried, dead_lettered=dead_lettered,
++                quarantined_tenants=sorted(self.quarantined_tenants),
++                per_tenant_delivered=per_tenant,
++            )
+diff --git a/environment/app/fair_scheduler.py b/environment/app/fair_scheduler.py
+index cfb4913..5e468cc 100644
+--- a/environment/app/fair_scheduler.py
++++ b/environment/app/fair_scheduler.py
+@@ -1,20 +1,82 @@
+ # SPDX-License-Identifier: MIT
+-"""Fairness scheduler abstractions for webhook dispatch (M1 baseline: naive FIFO passthrough)."""
++"""Weighted token-bucket fairness scheduler for multi-tenant webhook dispatch."""
+ 
+ from __future__ import annotations
+ 
++from dataclasses import dataclass
+ from typing import Any
+ 
++SQL_BULK_QUARANTINE_DLQ = """
++WITH picked AS (
++    SELECT id FROM webhook_events
++    WHERE tenant_id = current_setting('app.tenant_id', true) AND status = 'queued'
++    ORDER BY created_at ASC
++    LIMIT 200
++),
++moved AS (
++    UPDATE webhook_events w
++    SET status = 'dead_lettered',
++        retry_count = GREATEST(w.retry_count, $1),
++        last_error = COALESCE(w.last_error, 'tenant_quarantined_retry_storm')
++    FROM picked p
++    WHERE w.id = p.id
++    RETURNING w.event_id, w.tenant_id, w.payload_hash, w.retry_count, w.last_error
++),
++ins AS (
++    INSERT INTO dlq_entries (
++        event_id, tenant_id, payload_hash, attempts, error_code, quarantined_at
++    )
++    SELECT event_id, tenant_id, payload_hash, retry_count, last_error, NOW()
++    FROM moved
++    ON CONFLICT (event_id) DO NOTHING
++    RETURNING event_id
++)
++SELECT COUNT(*) FROM moved
++"""
++
++
++@dataclass
++class TokenBucket:
++    capacity: float
++    refill_per_sec: float
++    tokens: float
++    last_refill: float
++
++    def refill(self, now: float) -> None:
++        elapsed = max(0.0, now - self.last_refill)
++        self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_per_sec)
++        self.last_refill = now
++
++    def available_slots(self, weight: int) -> int:
++        return min(int(self.tokens), weight)
++
++    def consume(self, count: int) -> None:
++        self.tokens = max(0.0, self.tokens - float(count))
++
+ 
+ class FairScheduler:
+-    """BASELINE BUG: grants unbounded slots without per-tenant token buckets or weights."""
++    """Per-tenant weighted token-bucket scheduler enforcing tier fairness."""
+ 
+     def __init__(self, base_refill_per_sec: float = 40.0) -> None:
+         self.base_refill_per_sec = base_refill_per_sec
++        self._buckets: dict[str, TokenBucket] = {}
++
++    def _get_bucket(self, tenant_id: str, weight: int, now: float) -> TokenBucket:
++        bucket = self._buckets.get(tenant_id)
++        cap = float(weight * 2)
++        rate = self.base_refill_per_sec * float(weight)
++        if bucket is None:
++            bucket = TokenBucket(capacity=cap, refill_per_sec=rate, tokens=float(weight),
++                                 last_refill=now)
++            self._buckets[tenant_id] = bucket
++        else:
++            bucket.capacity = cap
++            bucket.refill_per_sec = rate
++            bucket.refill(now)
++        return bucket
+ 
+     def slots_for_tenant(self, tenant_id: str, weight: int, now: float) -> int:
+-        _ = (tenant_id, weight, now)
+-        return 50
++        return self._get_bucket(tenant_id, weight, now).available_slots(weight)
+ 
+     def select_round(
+         self,
+@@ -23,9 +85,19 @@ class FairScheduler:
+         max_events: int,
+     ) -> list[tuple[dict[str, Any], str]]:
+         selected: list[tuple[dict[str, Any], str]] = []
+-        for tid, jobs in queues.items():
+-            for job in jobs:
++        active = {tid: list(jobs) for tid, jobs in queues.items() if jobs}
++        while active and len(selected) < max_events:
++            progressed = False
++            for tid in list(active.keys()):
+                 if len(selected) >= max_events:
+-                    return selected
+-                selected.append((job, tenant_urls[tid]))
++                    break
++                if active[tid]:
++                    job = active[tid].pop(0)
++                    selected.append((job, tenant_urls[tid]))
++                    self._buckets[tid].consume(1)
++                    progressed = True
++                if not active[tid]:
++                    del active[tid]
++            if not progressed:
++                break
+         return selected
+diff --git a/environment/app/tenant_pool.py b/environment/app/tenant_pool.py
+index 70f19a9..d03ba63 100644
+--- a/environment/app/tenant_pool.py
++++ b/environment/app/tenant_pool.py
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: MIT
+-"""Multi-tenant PostgreSQL connection pool (M1 baseline with pooled RLS context bleed)."""
++"""Multi-tenant PostgreSQL connection pool enforcing transaction-local RLS context."""
+ 
+ from __future__ import annotations
+ 
++import re
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from typing import Any
+@@ -11,9 +12,11 @@ import asyncpg
+ 
+ from app.config import RLS_TENANT_TABLES, Settings
+ 
++_TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$")
++
+ 
+ class TenantPool:
+-    """Pooled asyncpg wrapper for non-superuser role `saas_app`."""
++    """Pooled asyncpg wrapper for non-superuser role `saas_app` with strict SET LOCAL RLS."""
+ 
+     def __init__(self, settings: Settings | None = None) -> None:
+         self.settings = settings or Settings.from_env()
+@@ -47,10 +50,13 @@ class TenantPool:
+ 
+     @asynccontextmanager
+     async def tenant_transaction(self, tenant_id: str) -> AsyncIterator[asyncpg.Connection]:
+-        """BASELINE BUG: uses session-level set_config(..., false) with no transaction or reset."""
++        """Run tenant-scoped SQL inside an explicit tx with transaction-local SET LOCAL."""
++        if not tenant_id or not _TENANT_ID_RE.match(tenant_id):
++            raise ValueError(f"Invalid tenant_id: {tenant_id!r}")
+         async with self.pool.acquire() as conn:
+-            await conn.execute("SELECT set_config('app.tenant_id', $1, false)", tenant_id)
+-            yield conn
++            async with conn.transaction():
++                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
++                yield conn
+ 
+     async def probe_raw_connection_hygiene(self) -> dict[str, Any]:
+         """Acquire a pooled connection without setting tenant_id and inspect session bleed."""
+diff --git a/environment/db/schema.sql b/environment/db/schema.sql
+index 0cfca1e..19f5816 100644
+--- a/environment/db/schema.sql
++++ b/environment/db/schema.sql
+@@ -45,8 +45,7 @@ CREATE TABLE IF NOT EXISTS webhook_events (
+ CREATE INDEX IF NOT EXISTS idx_webhook_tenant_status_created
+     ON webhook_events (tenant_id, status, created_at ASC, id ASC);
+ 
+-CREATE INDEX IF NOT EXISTS idx_webhook_status_created
+-    ON webhook_events (status, created_at ASC, id ASC);
++DROP INDEX IF EXISTS idx_webhook_status_created;
+ 
+ CREATE TABLE IF NOT EXISTS dlq_entries (
+     id BIGSERIAL PRIMARY KEY,
+@@ -133,6 +132,13 @@ ALTER TABLE billing_holds ENABLE ROW LEVEL SECURITY;
+ ALTER TABLE billing_ledger ENABLE ROW LEVEL SECURITY;
+ ALTER TABLE reconcile_checkpoints ENABLE ROW LEVEL SECURITY;
+ 
++ALTER TABLE webhook_events FORCE ROW LEVEL SECURITY;
++ALTER TABLE dlq_entries FORCE ROW LEVEL SECURITY;
++ALTER TABLE usage_events FORCE ROW LEVEL SECURITY;
++ALTER TABLE billing_holds FORCE ROW LEVEL SECURITY;
++ALTER TABLE billing_ledger FORCE ROW LEVEL SECURITY;
++ALTER TABLE reconcile_checkpoints FORCE ROW LEVEL SECURITY;
++
+ DROP POLICY IF EXISTS webhook_events_tenant_iso ON webhook_events;
+ CREATE POLICY webhook_events_tenant_iso ON webhook_events
+     USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))

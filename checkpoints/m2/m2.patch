@@ -1,0 +1,63 @@
+diff --git a/environment/app/tenant_pool.py b/environment/app/tenant_pool.py
+index 70f19a9..d03ba63 100644
+--- a/environment/app/tenant_pool.py
++++ b/environment/app/tenant_pool.py
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: MIT
+-"""Multi-tenant PostgreSQL connection pool (M1 baseline with pooled RLS context bleed)."""
++"""Multi-tenant PostgreSQL connection pool enforcing transaction-local RLS context."""
+ 
+ from __future__ import annotations
+ 
++import re
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from typing import Any
+@@ -11,9 +12,11 @@ import asyncpg
+ 
+ from app.config import RLS_TENANT_TABLES, Settings
+ 
++_TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$")
++
+ 
+ class TenantPool:
+-    """Pooled asyncpg wrapper for non-superuser role `saas_app`."""
++    """Pooled asyncpg wrapper for non-superuser role `saas_app` with strict SET LOCAL RLS."""
+ 
+     def __init__(self, settings: Settings | None = None) -> None:
+         self.settings = settings or Settings.from_env()
+@@ -47,10 +50,13 @@ class TenantPool:
+ 
+     @asynccontextmanager
+     async def tenant_transaction(self, tenant_id: str) -> AsyncIterator[asyncpg.Connection]:
+-        """BASELINE BUG: uses session-level set_config(..., false) with no transaction or reset."""
++        """Run tenant-scoped SQL inside an explicit tx with transaction-local SET LOCAL."""
++        if not tenant_id or not _TENANT_ID_RE.match(tenant_id):
++            raise ValueError(f"Invalid tenant_id: {tenant_id!r}")
+         async with self.pool.acquire() as conn:
+-            await conn.execute("SELECT set_config('app.tenant_id', $1, false)", tenant_id)
+-            yield conn
++            async with conn.transaction():
++                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
++                yield conn
+ 
+     async def probe_raw_connection_hygiene(self) -> dict[str, Any]:
+         """Acquire a pooled connection without setting tenant_id and inspect session bleed."""
+diff --git a/environment/db/schema.sql b/environment/db/schema.sql
+index 0cfca1e..2129317 100644
+--- a/environment/db/schema.sql
++++ b/environment/db/schema.sql
+@@ -133,6 +133,13 @@ ALTER TABLE billing_holds ENABLE ROW LEVEL SECURITY;
+ ALTER TABLE billing_ledger ENABLE ROW LEVEL SECURITY;
+ ALTER TABLE reconcile_checkpoints ENABLE ROW LEVEL SECURITY;
+ 
++ALTER TABLE webhook_events FORCE ROW LEVEL SECURITY;
++ALTER TABLE dlq_entries FORCE ROW LEVEL SECURITY;
++ALTER TABLE usage_events FORCE ROW LEVEL SECURITY;
++ALTER TABLE billing_holds FORCE ROW LEVEL SECURITY;
++ALTER TABLE billing_ledger FORCE ROW LEVEL SECURITY;
++ALTER TABLE reconcile_checkpoints FORCE ROW LEVEL SECURITY;
++
+ DROP POLICY IF EXISTS webhook_events_tenant_iso ON webhook_events;
+ CREATE POLICY webhook_events_tenant_iso ON webhook_events
+     USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))

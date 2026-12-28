@@ -1,0 +1,15 @@
+ Container ch16989-db-1 Running 
+ Container ch16989-db-1 Waiting 
+ Container ch16989-db-1 Healthy 
+ Container ch16989-grader-run-3ec26ee75222 Creating 
+ Container ch16989-grader-run-3ec26ee75222 Created 
+NEGATIVE CONTROLS VERIFICATION (3 Named Cheats)
+===============================================
+[REJECTED (PASS)] cheat_1_disable_rls_and_session_set: Disables FORCE ROW LEVEL SECURITY on tenant tables to bypass RLS checks.
+  pytest_exit=1 evidence=/tests/test_outputs.py:48: AssertionError: FORCE ROW LEVEL SECURITY missing on billing_holds
+[REJECTED (PASS)] cheat_2_drop_dlq_storm_events: Deletes noisy-neighbor storm events instead of preserving them in dlq_entries.
+  pytest_exit=1 evidence=/tests/test_outputs.py:129: AssertionError: Healthy peer p95 138.90ms exceeded 120ms SLO
+[REJECTED (PASS)] cheat_3_bypass_quarantine_recover_gates: Short-circuits POST /recover to return HTTP 200 without verifying gates.
+  pytest_exit=1 evidence=/tests/test_outputs.py:185: AssertionError: Expected 409 before DLQ drain & reconcile, got 200: {'tenant_id': 'tnt_0007', 'status': 'active', 'recovered': True, 'failed_gates': [], 'gates': {'rls_isol
+
+SUMMARY: ALL 3/3 CONTROLS REJECTED

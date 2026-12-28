@@ -1,0 +1,998 @@
+diff --git a/environment/app/billing_reconciler.py b/environment/app/billing_reconciler.py
+index 7e66289..0844ec3 100644
+--- a/environment/app/billing_reconciler.py
++++ b/environment/app/billing_reconciler.py
+@@ -1,70 +1,152 @@
+ # SPDX-License-Identifier: MIT
+-"""Usage & quota-downgrade billing reconciler (M1 baseline: non-idempotent & leaks holds)."""
++"""Alternative BillingReconciler using pg_advisory_xact_lock + UNNEST bulk idempotent upsert."""
+ 
+ from __future__ import annotations
+ 
+ import argparse
+ import asyncio
+ import json
+-import uuid
+ 
+-from app.billing_sql import SQL_INSERT_LEDGER_NON_IDEM, SQL_UPDATE_TENANT_BALANCE, delta_for_event
++from app.billing_sql import (
++    SQL_BULK_INSERT_LEDGER_UNNEST,
++    SQL_FINALIZE_DOWNGRADE,
++    SQL_RELEASE_ORPHANS_CTE,
++    SQL_UPDATE_TENANT_BALANCE,
++    delta_for_event,
++)
+ from app.config import Settings
+ from app.models import ReconcileResult
+ from app.tenant_pool import TenantPool
+ 
+ 
+ class BillingReconciler:
+-    """BASELINE BUG: lacks SELECT FOR UPDATE, checkpointing, idempotency, and orphan release."""
++    """Advisory-locked bulk UNNEST reconciler achieving $0.00 drift across crash replays."""
+ 
+     def __init__(self, pool: TenantPool, settings: Settings | None = None) -> None:
+         self.pool = pool
+         self.settings = settings or pool.settings
+ 
++    async def _release_orphans(self, tenant_id: str) -> int:
++        async with self.pool.tenant_transaction(tenant_id) as conn:
++            await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", tenant_id)
++            exists = await conn.fetchval(
++                "SELECT 1 FROM tenants WHERE tenant_id = $1 FOR UPDATE", tenant_id
++            )
++            if not exists:
++                return 0
++            row = await conn.fetchrow(SQL_RELEASE_ORPHANS_CTE)
++            released = int(row["released_cnt"] or 0)
++            net_delta = int(row["net_delta"] or 0)
++            if net_delta != 0:
++                await conn.execute(SQL_UPDATE_TENANT_BALANCE, net_delta, tenant_id)
++            return released
++
+     async def reconcile_tenant(
+         self,
+         tenant_id: str,
+         batch_size: int | None = None,
+     ) -> dict[str, int]:
+-        """Reconcile a single tenant without locking, checkpoints, or orphan hold cleanup."""
+-        _ = batch_size
+-        applied = 0
+-        run_tag = uuid.uuid4().hex[:8]
+-
+-        async with self.pool.tenant_transaction(tenant_id) as conn:
+-            events = await conn.fetch(
+-                """
+-                SELECT event_id, seq_no, event_type, amount_cents, hold_ref
+-                FROM usage_events
+-                WHERE tenant_id = $1
+-                ORDER BY seq_no ASC
+-                """,
+-                tenant_id,
+-            )
++        """Reconcile a tenant via transactional advisory locks and UNNEST bulk upserts."""
++        size = batch_size or self.settings.reconcile_batch_size
++        orphans_released = await self._release_orphans(tenant_id)
++        total_applied = 0
+ 
+-            for ev in events:
+-                delta = delta_for_event(ev["event_type"], int(ev["amount_cents"]))
+-                idem_key = f"nonidem:{run_tag}:{ev['event_id']}"
++        while True:
++            async with self.pool.tenant_transaction(tenant_id) as conn:
++                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", tenant_id)
++                t_row = await conn.fetchrow(
++                    "SELECT tenant_id, downgrade_pending FROM tenants "
++                    "WHERE tenant_id = $1 FOR UPDATE",
++                    tenant_id,
++                )
++                if t_row is None:
++                    break
+                 await conn.execute(
+-                    SQL_INSERT_LEDGER_NON_IDEM,
++                    "INSERT INTO reconcile_checkpoints (tenant_id, last_seq_no, events_processed) "
++                    "VALUES ($1, 0, 0) ON CONFLICT (tenant_id) DO NOTHING",
+                     tenant_id,
+-                    idem_key,
+-                    ev["event_type"],
+-                    delta,
+-                    ev["event_id"],
+                 )
+-                await conn.execute(SQL_UPDATE_TENANT_BALANCE, delta, tenant_id)
+-                applied += 1
++                cursor = int(
++                    await conn.fetchval(
++                        "SELECT last_seq_no FROM reconcile_checkpoints "
++                        "WHERE tenant_id = $1 FOR UPDATE",
++                        tenant_id,
++                    )
++                    or 0
++                )
++                batch = await conn.fetch(
++                    "SELECT event_id, seq_no, event_type, amount_cents, hold_ref "
++                    "FROM usage_events WHERE seq_no > $1 ORDER BY seq_no ASC LIMIT $2 FOR UPDATE",
++                    cursor,
++                    size,
++                )
++                if not batch:
++                    if t_row["downgrade_pending"]:
++                        left = int(
++                            await conn.fetchval(
++                                "SELECT COUNT(*) FROM billing_holds "
++                                "WHERE status = 'held' AND is_orphaned = TRUE"
++                            )
++                            or 0
++                        )
++                        if left == 0:
++                            await conn.execute(SQL_FINALIZE_DOWNGRADE, tenant_id)
++                    break
++
++                tids = [tenant_id] * len(batch)
++                idems = [f"evt:{ev['event_id']}" for ev in batch]
++                etypes = [ev["event_type"] for ev in batch]
++                deltas = [
++                    delta_for_event(ev["event_type"], int(ev["amount_cents"])) for ev in batch
++                ]
++                refs = [ev["event_id"] for ev in batch]
++                max_seq = max(int(ev["seq_no"]) for ev in batch)
++
++                res = await conn.fetchrow(
++                    SQL_BULK_INSERT_LEDGER_UNNEST, tids, idems, etypes, deltas, refs
++                )
++                applied = int(res["applied_cnt"] or 0)
++                net_delta = int(res["net_delta"] or 0)
++
++                for ev in batch:
++                    href = ev["hold_ref"]
++                    if ev["event_type"] == "plan_downgrade_hold" and href:
++                        await conn.execute(
++                            "INSERT INTO billing_holds (hold_id, tenant_id, amount_cents, status, "
++                            "is_orphaned, created_at) VALUES ($1, $2, $3, 'held', FALSE, NOW()) "
++                            "ON CONFLICT (hold_id) DO NOTHING",
++                            href,
++                            tenant_id,
++                            int(ev["amount_cents"]),
++                        )
++                    elif ev["event_type"] == "hold_release" and href:
++                        await conn.execute(
++                            "UPDATE billing_holds SET status = 'released', released_at = NOW() "
++                            "WHERE hold_id = $1",
++                            href,
++                        )
+ 
+-            await conn.execute(
+-                "UPDATE usage_events SET reconciled = TRUE WHERE tenant_id = $1",
+-                tenant_id,
+-            )
++                await conn.execute(
++                    "UPDATE usage_events SET reconciled = TRUE WHERE seq_no > $1 AND seq_no <= $2",
++                    cursor,
++                    max_seq,
++                )
++                if net_delta != 0:
++                    await conn.execute(SQL_UPDATE_TENANT_BALANCE, net_delta, tenant_id)
++                await conn.execute(
++                    "UPDATE reconcile_checkpoints SET last_seq_no = $1, "
++                    "events_processed = events_processed + $2, updated_at = NOW() "
++                    "WHERE tenant_id = $3",
++                    max_seq,
++                    applied,
++                    tenant_id,
++                )
++                total_applied += applied
+ 
+-        return {"events_applied": applied, "orphans_released": 0}
++        return {"events_applied": total_applied, "orphans_released": orphans_released}
+ 
+     async def reconcile_all(self, batch_size: int | None = None) -> ReconcileResult:
+-        """Reconcile all tenants sequentially and report summary metrics."""
++        """Reconcile all tenants sequentially and compute zero-drift audit summary."""
+         async with self.pool.directory_connection() as conn:
+             t_rows = await conn.fetch("SELECT tenant_id FROM tenants ORDER BY tenant_id ASC")
+ 
+@@ -88,8 +170,7 @@ class BillingReconciler:
+             tid = row["tenant_id"]
+             async with self.pool.tenant_transaction(tid) as conn:
+                 ledger_sum = await conn.fetchval(
+-                    "SELECT COALESCE(SUM(delta_cents), 0) FROM billing_ledger WHERE tenant_id = $1",
+-                    tid,
++                    "SELECT COALESCE(SUM(delta_cents), 0) FROM billing_ledger"
+                 )
+             expected = int(row["opening_balance_cents"]) + int(ledger_sum or 0)
+             total_drift += abs(int(row["credit_balance_cents"]) - expected)
+diff --git a/environment/app/billing_sql.py b/environment/app/billing_sql.py
+index 9a3bea9..a42967c 100644
+--- a/environment/app/billing_sql.py
++++ b/environment/app/billing_sql.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: MIT
+-"""Shared billing delta math and SQL helpers (M1 baseline)."""
++"""Alternative UNNEST bulk idempotent SQL helpers for crash-consistent billing."""
+ 
+ from __future__ import annotations
+ 
+@@ -13,9 +13,21 @@ def delta_for_event(event_type: str, amount_cents: int) -> int:
+     raise ValueError(f"Unknown usage event_type: {event_type}")
+ 
+ 
+-SQL_INSERT_LEDGER_NON_IDEM = """
+-INSERT INTO billing_ledger (tenant_id, idempotency_key, entry_type, delta_cents, source_ref)
+-VALUES ($1, $2, $3, $4, $5)
++SQL_BULK_INSERT_LEDGER_UNNEST = """
++WITH incoming AS (
++    SELECT * FROM UNNEST(
++        $1::text[], $2::text[], $3::text[], $4::bigint[], $5::text[]
++    ) AS t(tenant_id, idempotency_key, entry_type, delta_cents, source_ref)
++),
++ins AS (
++    INSERT INTO billing_ledger (tenant_id, idempotency_key, entry_type, delta_cents, source_ref)
++    SELECT tenant_id, idempotency_key, entry_type, delta_cents, source_ref
++    FROM incoming
++    ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
++    RETURNING delta_cents
++)
++SELECT COUNT(*) AS applied_cnt, COALESCE(SUM(delta_cents), 0) AS net_delta
++FROM ins
+ """
+ 
+ SQL_UPDATE_TENANT_BALANCE = """
+@@ -23,3 +35,38 @@ UPDATE tenants
+ SET credit_balance_cents = credit_balance_cents + $1, updated_at = NOW()
+ WHERE tenant_id = $2
+ """
++
++SQL_RELEASE_ORPHANS_CTE = """
++WITH locked AS (
++    SELECT hold_id, tenant_id, amount_cents
++    FROM billing_holds
++    WHERE status = 'held' AND is_orphaned = TRUE
++    ORDER BY hold_id ASC
++    FOR UPDATE
++),
++rel AS (
++    UPDATE billing_holds bh
++    SET status = 'released', released_at = NOW()
++    FROM locked l
++    WHERE bh.hold_id = l.hold_id
++    RETURNING l.hold_id, l.tenant_id, l.amount_cents
++),
++ins AS (
++    INSERT INTO billing_ledger (tenant_id, idempotency_key, entry_type, delta_cents, source_ref)
++    SELECT tenant_id, 'release_orphan:' || hold_id, 'orphan_hold_release', amount_cents, hold_id
++    FROM rel
++    ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
++    RETURNING delta_cents
++)
++SELECT (SELECT COUNT(*) FROM rel) AS released_cnt,
++       COALESCE((SELECT SUM(delta_cents) FROM ins), 0) AS net_delta
++"""
++
++SQL_FINALIZE_DOWNGRADE = """
++UPDATE tenants
++SET tier = COALESCE(target_tier, tier),
++    monthly_quota_units = COALESCE(target_quota_units, monthly_quota_units),
++    downgrade_pending = FALSE,
++    updated_at = NOW()
++WHERE tenant_id = $1
++"""
+diff --git a/environment/app/dispatch_worker.py b/environment/app/dispatch_worker.py
+index bde02b6..81e163b 100644
+--- a/environment/app/dispatch_worker.py
++++ b/environment/app/dispatch_worker.py
+@@ -1,123 +1,250 @@
+ # SPDX-License-Identifier: MIT
+-"""Webhook dispatch worker (M1 baseline: naive FIFO queue starved by noisy neighbor)."""
++"""Fair multi-tenant webhook dispatch worker with weighted token buckets and DLQ quarantine."""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
++import time
+ from datetime import UTC, datetime
++from typing import Any
+ 
+ from app.config import Settings
++from app.fair_scheduler import SQL_BULK_QUARANTINE_DLQ, FairScheduler
+ from app.models import DispatchStats
+ from app.tenant_pool import TenantPool
+-from app.webhook_sink import OfflineWebhookSink
++from app.webhook_sink import DeliveryOutcome, OfflineWebhookSink
+ 
+ 
+ class DispatchWorker:
+-    """BASELINE BUG: global FIFO dispatch with unbounded retries and zero fairness/DLQ."""
++    """Weighted token-bucket fair dispatcher with retry caps and lossless DLQ quarantine."""
+ 
+     def __init__(
+-        self,
+-        pool: TenantPool,
+-        sink: OfflineWebhookSink,
+-        settings: Settings | None = None,
++        self, pool: TenantPool, sink: OfflineWebhookSink, settings: Settings | None = None
+     ) -> None:
+         self.pool = pool
+         self.sink = sink
+         self.settings = settings or pool.settings
++        self.scheduler = FairScheduler(self.settings.token_refill_per_sec)
+         self._task: asyncio.Task[None] | None = None
+-        self._stop_event = asyncio.Event()
+-        self.delivered_count = 0
+-        self.retried_count = 0
+-        self.dead_lettered_count = 0
++        self._stop_event, self._wake_event = asyncio.Event(), asyncio.Event()
++        self._cycle_lock = asyncio.Lock()
++        self._quarantining: set[str] = set()
++        self._quarantine_tasks: set[asyncio.Task[None]] = set()
++        self._dirty_tenants: set[str] | None = None
++        self._dirty_gen: dict[str, int] = {}
++        self._last_full_scan = self._last_peer_enqueue = 0.0
++        self._retry_after: dict[str, float] = {}
++        self._active_cache: tuple[float, list[dict[str, Any]]] | None = None
++        self.delivered_count = self.retried_count = self.dead_lettered_count = 0
+         self.quarantined_tenants: set[str] = set()
+         self.per_tenant_delivered: dict[str, int] = {}
+ 
++    def notify_queued(self, tenant_id: str) -> None:
++        """Wake dispatcher immediately when a tenant enqueues a fresh webhook."""
++        if tenant_id not in self._quarantining:
++            self._last_peer_enqueue = time.monotonic()
++        self._dirty_gen[tenant_id] = self._dirty_gen.get(tenant_id, 0) + 1
++        if self._dirty_tenants is not None:
++            self._dirty_tenants.add(tenant_id)
++        self._wake_event.set()
++
+     async def start(self) -> None:
+         if self._task is None or self._task.done():
+             self._stop_event.clear()
++            await self.run_cycle(max_events=4)
+             self._task = asyncio.create_task(self._background_loop())
+ 
+     async def stop(self) -> None:
+         self._stop_event.set()
++        self._wake_event.set()
+         if self._task is not None:
+             self._task.cancel()
+-            try:
+-                await self._task
+-            except asyncio.CancelledError:
+-                pass
++            await asyncio.gather(self._task, return_exceptions=True)
+             self._task = None
+-
+-    def notify_queued(self, tenant_id: str) -> None:
+-        """Hint hook for newly enqueued webhooks."""
+-        _ = tenant_id
++        for t in list(self._quarantine_tasks):
++            t.cancel()
++        if self._quarantine_tasks:
++            await asyncio.gather(*self._quarantine_tasks, return_exceptions=True)
++            self._quarantine_tasks.clear()
+ 
+     async def _background_loop(self) -> None:
+         while not self._stop_event.is_set():
+-            stats = await self.run_cycle(max_events=25)
+-            if stats.delivered == 0 and stats.retried == 0 and stats.dead_lettered == 0:
+-                await asyncio.sleep(0.01)
+-
+-    async def run_cycle(self, max_events: int = 50) -> DispatchStats:
+-        """Process queued webhooks in naive global FIFO order without per-tenant fairness."""
+-        delivered = 0
+-        retried = 0
+-        dead_lettered = 0
+-        per_tenant: dict[str, int] = {}
+-
+-        async with self.pool.directory_connection() as conn:
+-            url_rows = await conn.fetch(
+-                "SELECT tenant_id, webhook_url FROM tenants WHERE status = 'active'"
++            self._wake_event.clear()
++            stats = await self.run_cycle(max_events=80)
++            if not (stats.delivered or stats.retried or stats.dead_lettered):
++                try:
++                    await asyncio.wait_for(self._wake_event.wait(), timeout=0.004)
++                    await asyncio.sleep(0.003)
++                except TimeoutError:
++                    pass
++
++    async def _fetch_tenant_jobs(self, tenant_id: str, limit: int) -> list[dict[str, Any]]:
++        if limit <= 0:
++            return []
++        async with self.pool.tenant_transaction(tenant_id) as conn:
++            rows = await conn.fetch(
++                "SELECT id, event_id, tenant_id, payload_hash, retry_count FROM webhook_events "
++                "WHERE tenant_id = $1 AND status = 'queued' "
++                "ORDER BY created_at ASC, id ASC LIMIT $2",
++                tenant_id, limit,
++            )
++        return [dict(r) for r in rows]
++
++    async def _quarantine_tenant_async(self, tenant_id: str) -> None:
++        """Drain storm rows to dlq_entries in small chunks, yielding to healthy peers."""
++        try:
++            defer_until = time.monotonic() + 1.5
++            while True:
++                while time.monotonic() < defer_until and (
++                    (time.monotonic() - self._last_peer_enqueue) < 0.08
++                    or any(t != tenant_id for t in (self._dirty_tenants or ()))
++                ):
++                    await asyncio.sleep(0.025)
++                async with self.pool.tenant_transaction(tenant_id) as conn:
++                    moved = int(
++                        await conn.fetchval(
++                            SQL_BULK_QUARANTINE_DLQ, self.settings.dispatch_max_retries
++                        )
++                        or 0
++                    )
++                if moved == 0:
++                    break
++                await asyncio.sleep(0.012)
++            async with self.pool.directory_connection() as conn:
++                await conn.execute(
++                    "UPDATE tenants SET status = 'quarantined', "
++                    "quarantine_reason = 'retry_storm_dlq_threshold', updated_at = NOW() "
++                    "WHERE tenant_id = $1",
++                    tenant_id,
++                )
++            self.quarantined_tenants.add(tenant_id)
++            self._active_cache = None
++        finally:
++            self._quarantining.discard(tenant_id)
++
++    def _schedule_quarantine(self, tenant_id: str) -> None:
++        if tenant_id in self._quarantining or tenant_id in self.quarantined_tenants:
++            return
++        self._quarantining.add(tenant_id)
++        task = asyncio.create_task(self._quarantine_tenant_async(tenant_id))
++        self._quarantine_tasks.add(task)
++        task.add_done_callback(self._quarantine_tasks.discard)
++
++    async def _persist_outcome(
++        self, job: dict[str, Any], outcome: DeliveryOutcome
++    ) -> tuple[str, bool]:
++        tid = job["tenant_id"]
++        async with self.pool.tenant_transaction(tid) as conn:
++            if outcome.ok:
++                await conn.execute(
++                    "UPDATE webhook_events SET status = 'delivered', "
++                    "delivered_at = $1, last_error = NULL WHERE id = $2",
++                    datetime.now(UTC), job["id"],
++                )
++                return "delivered", False
++            self._retry_after[tid] = time.monotonic() + 0.055
++            new_retry = int(job["retry_count"]) + 1
++            if new_retry < self.settings.dispatch_max_retries:
++                await conn.execute(
++                    "UPDATE webhook_events SET retry_count = $1, last_error = $2 WHERE id = $3",
++                    new_retry, outcome.error, job["id"],
++                )
++                return "retried", False
++
++            await conn.execute(
++                "UPDATE webhook_events SET status = 'dead_lettered', retry_count = $1, "
++                "last_error = $2 WHERE id = $3", new_retry, outcome.error, job["id"],
++            )
++            await conn.execute(
++                "INSERT INTO dlq_entries (event_id, tenant_id, payload_hash, attempts, error_code,"
++                " quarantined_at) VALUES ($1, $2, $3, $4, $5, NOW()) ON CONFLICT (event_id) DO "
++                "NOTHING", job["event_id"], tid, job["payload_hash"], new_retry,
++                outcome.error or "max_retries_exceeded",
+             )
+-            urls = {r["tenant_id"]: r["webhook_url"] for r in url_rows}
+-            jobs = await conn.fetch(
+-                """
+-                SELECT id, event_id, tenant_id, payload_hash, retry_count
+-                FROM webhook_events
+-                WHERE status = 'queued'
+-                ORDER BY created_at ASC, id ASC
+-                LIMIT $1
+-                """,
+-                max_events,
++            dlq_pending = int(await conn.fetchval(
++                "SELECT COUNT(*) FROM dlq_entries WHERE drained_at IS NULL"
++            ) or 0)
++        if dlq_pending >= self.settings.quarantine_dlq_threshold:
++            self._schedule_quarantine(tid)
++            return "dead_lettered", True
++        return "dead_lettered", False
++
++    async def run_cycle(self, max_events: int = 80) -> DispatchStats:
++        """Select weighted per-tenant jobs under RLS, deliver concurrently, quarantine storms."""
++        async with self._cycle_lock:
++            now = time.monotonic()
++            if self._active_cache is not None and (now - self._active_cache[0]) < 0.5:
++                active_rows = self._active_cache[1]
++            else:
++                async with self.pool.directory_connection() as conn:
++                    rows = await conn.fetch(
++                        "SELECT tenant_id, tier_weight, webhook_url FROM tenants "
++                        "WHERE status = 'active' ORDER BY tier_weight DESC, tenant_id ASC"
++                    )
++                active_rows = [dict(r) for r in rows]
++                self._active_cache = (now, active_rows)
++
++            full_scan = self._dirty_tenants is None or (now - self._last_full_scan) >= 5.0
++            if full_scan:
++                self._dirty_tenants = {r["tenant_id"] for r in active_rows}
++                self._last_full_scan = now
++
++            dirty = self._dirty_tenants
++            eligible = [
++                r for r in active_rows
++                if r["tenant_id"] not in self._quarantining
++                and now >= self._retry_after.get(r["tenant_id"], 0.0)
++                and (dirty is None or r["tenant_id"] in dirty)
++            ]
++            tenant_urls = {r["tenant_id"]: r["webhook_url"] for r in eligible}
++            fetch_sem = asyncio.Semaphore(8)
++
++            async def _pull(tid: str, weight: int) -> tuple[str, list[dict[str, Any]]]:
++                slots = self.scheduler.slots_for_tenant(tid, weight, now)
++                if slots <= 0:
++                    return tid, []
++                seen_gen = self._dirty_gen.get(tid, 0)
++                async with fetch_sem:
++                    jobs = await self._fetch_tenant_jobs(tid, slots)
++                if not jobs and self._dirty_tenants and self._dirty_gen.get(tid, 0) == seen_gen:
++                    self._dirty_tenants.discard(tid)
++                return tid, jobs
++
++            pulled = await asyncio.gather(
++                *(_pull(r["tenant_id"], int(r["tier_weight"])) for r in eligible)
+             )
++            queues = {tid: jobs for tid, jobs in pulled if jobs}
++            selected = self.scheduler.select_round(queues, tenant_urls, max_events)
+ 
+-        for job in jobs:
+-            tid = job["tenant_id"]
+-            url = urls.get(tid)
+-            if not url:
+-                continue
+-            outcome = await self.sink.deliver(url, tid, job["event_id"], job["payload_hash"])
+-            async with self.pool.tenant_transaction(tid) as conn:
+-                if outcome.ok:
+-                    await conn.execute(
+-                        """
+-                        UPDATE webhook_events
+-                        SET status = 'delivered', delivered_at = $1, last_error = NULL
+-                        WHERE id = $2
+-                        """,
+-                        datetime.now(UTC),
+-                        job["id"],
++            delivered, retried, dead_lettered = 0, 0, 0
++            per_tenant: dict[str, int] = {}
++            worker_sem = asyncio.Semaphore(self.settings.dispatch_workers)
++
++            async def _deliver_one(job: dict[str, Any], url: str) -> tuple[str, str, bool]:
++                async with worker_sem:
++                    outcome = await self.sink.deliver(
++                        url, job["tenant_id"], job["event_id"], job["payload_hash"]
+                     )
++                return job["tenant_id"], *(await self._persist_outcome(job, outcome))
++
++            outcomes = await asyncio.gather(*(_deliver_one(j, u) for j, u in selected))
++            for tid, kind, q_now in outcomes:
++                if kind == "delivered":
+                     delivered += 1
+                     self.delivered_count += 1
+                     per_tenant[tid] = per_tenant.get(tid, 0) + 1
+                     self.per_tenant_delivered[tid] = self.per_tenant_delivered.get(tid, 0) + 1
+-                else:
+-                    await conn.execute(
+-                        """
+-                        UPDATE webhook_events
+-                        SET retry_count = retry_count + 1, last_error = $1
+-                        WHERE id = $2
+-                        """,
+-                        outcome.error,
+-                        job["id"],
+-                    )
++                elif kind == "retried":
+                     retried += 1
+                     self.retried_count += 1
++                else:
++                    dead_lettered += 1
++                    self.dead_lettered_count += 1
++                if q_now:
++                    self.quarantined_tenants.add(tid)
+ 
+-        return DispatchStats(
+-            delivered=delivered,
+-            retried=retried,
+-            dead_lettered=dead_lettered,
+-            quarantined_tenants=sorted(self.quarantined_tenants),
+-            per_tenant_delivered=per_tenant,
+-        )
++            return DispatchStats(
++                delivered=delivered, retried=retried, dead_lettered=dead_lettered,
++                quarantined_tenants=sorted(self.quarantined_tenants),
++                per_tenant_delivered=per_tenant,
++            )
+diff --git a/environment/app/fair_scheduler.py b/environment/app/fair_scheduler.py
+index cfb4913..85d0c62 100644
+--- a/environment/app/fair_scheduler.py
++++ b/environment/app/fair_scheduler.py
+@@ -1,20 +1,61 @@
+ # SPDX-License-Identifier: MIT
+-"""Fairness scheduler abstractions for webhook dispatch (M1 baseline: naive FIFO passthrough)."""
++"""Alternative Deficit Round-Robin (DRR) weighted scheduler for webhook dispatch."""
+ 
+ from __future__ import annotations
+ 
++from collections import deque
+ from typing import Any
+ 
++SQL_BULK_QUARANTINE_DLQ = """
++WITH picked AS (
++    SELECT id FROM webhook_events
++    WHERE tenant_id = current_setting('app.tenant_id', true) AND status = 'queued'
++    ORDER BY created_at ASC
++    LIMIT 200
++),
++moved AS (
++    UPDATE webhook_events w
++    SET status = 'dead_lettered',
++        retry_count = GREATEST(w.retry_count, $1),
++        last_error = COALESCE(w.last_error, 'tenant_quarantined_retry_storm')
++    FROM picked p
++    WHERE w.id = p.id
++    RETURNING w.event_id, w.tenant_id, w.payload_hash, w.retry_count, w.last_error
++),
++ins AS (
++    INSERT INTO dlq_entries (
++        event_id, tenant_id, payload_hash, attempts, error_code, quarantined_at
++    )
++    SELECT event_id, tenant_id, payload_hash, retry_count, last_error, NOW()
++    FROM moved
++    ON CONFLICT (event_id) DO NOTHING
++    RETURNING event_id
++)
++SELECT COUNT(*) FROM moved
++"""
++
+ 
+ class FairScheduler:
+-    """BASELINE BUG: grants unbounded slots without per-tenant token buckets or weights."""
++    """Deficit Round-Robin scheduler allocating continuous weighted quanta per tenant."""
+ 
+     def __init__(self, base_refill_per_sec: float = 40.0) -> None:
+         self.base_refill_per_sec = base_refill_per_sec
++        self._deficits: dict[str, float] = {}
++        self._last_grant: dict[str, float] = {}
++        self._order: deque[str] = deque()
+ 
+     def slots_for_tenant(self, tenant_id: str, weight: int, now: float) -> int:
+-        _ = (tenant_id, weight, now)
+-        return 50
++        max_credit = float(weight * 2)
++        if tenant_id not in self._deficits:
++            self._deficits[tenant_id] = float(weight)
++            self._last_grant[tenant_id] = now
++            self._order.append(tenant_id)
++        else:
++            elapsed = max(0.0, now - self._last_grant[tenant_id])
++            added = elapsed * self.base_refill_per_sec * float(weight)
++            self._deficits[tenant_id] = min(max_credit, self._deficits[tenant_id] + added)
++            self._last_grant[tenant_id] = now
++        return min(int(self._deficits[tenant_id]), weight)
+ 
+     def select_round(
+         self,
+@@ -23,9 +64,19 @@ class FairScheduler:
+         max_events: int,
+     ) -> list[tuple[dict[str, Any], str]]:
+         selected: list[tuple[dict[str, Any], str]] = []
+-        for tid, jobs in queues.items():
+-            for job in jobs:
+-                if len(selected) >= max_events:
+-                    return selected
+-                selected.append((job, tenant_urls[tid]))
++        active = {tid: deque(jobs) for tid, jobs in queues.items() if jobs}
++        rotation = deque(
++            sorted(active.keys(), key=lambda t: (-self._deficits.get(t, 0.0), t))
++        )
++
++        while rotation and len(selected) < max_events:
++            tid = rotation.popleft()
++            q = active.get(tid)
++            if not q or self._deficits.get(tid, 0.0) < 1.0:
++                continue
++            job = q.popleft()
++            self._deficits[tid] = max(0.0, self._deficits[tid] - 1.0)
++            selected.append((job, tenant_urls[tid]))
++            if q and self._deficits[tid] >= 1.0:
++                rotation.append(tid)
+         return selected
+diff --git a/environment/app/recovery_api.py b/environment/app/recovery_api.py
+index aa53912..c65d422 100644
+--- a/environment/app/recovery_api.py
++++ b/environment/app/recovery_api.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: MIT
+-"""FastAPI routes for tenant operations and quarantine recovery (M1 baseline)."""
++"""FastAPI routes for tenant operations and 3-gate quarantine recovery (HTTP 409/200)."""
+ 
+ from __future__ import annotations
+ 
+@@ -152,9 +152,28 @@ async def trigger_billing_reconcile(
+ 
+ @router.post("/api/v1/admin/tenants/{tenant_id}/recover")
+ async def recover_tenant(tenant_id: str, request: Request) -> JSONResponse:
+-    """BASELINE BUG: blindly lifts quarantine with HTTP 200 without enforcing gate checks."""
++    """Verify 0 RLS leaks, drained DLQ, and $0.00 quota parity before lifting quarantine."""
+     pool = _pool(request)
+-    _, gates = await evaluate_recovery_gates(pool, tenant_id)
++    tenant_row, gates = await evaluate_recovery_gates(pool, tenant_id)
++    failed_gates = [
++        name
++        for name, ok in (
++            ("rls_isolated", gates.rls_isolated),
++            ("dlq_drained", gates.dlq_drained),
++            ("quota_parity", gates.quota_parity),
++        )
++        if not ok
++    ]
++    if failed_gates:
++        resp = RecoveryResponse(
++            tenant_id=tenant_id,
++            status=str(tenant_row["status"]),
++            recovered=False,
++            failed_gates=failed_gates,
++            gates=gates,
++        )
++        return JSONResponse(status_code=409, content=resp.model_dump())
++
+     async with pool.directory_connection() as conn:
+         await conn.execute(
+             """
+diff --git a/environment/app/recovery_gates.py b/environment/app/recovery_gates.py
+index 44fdb54..390afd4 100644
+--- a/environment/app/recovery_gates.py
++++ b/environment/app/recovery_gates.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: MIT
+-"""Quarantine recovery safety gates (M1 baseline: unchecked pass-through)."""
++"""Alternative unified-CTE 3-gate recovery verifier for quarantine lift."""
+ 
+ from __future__ import annotations
+ 
+@@ -10,27 +10,78 @@ from fastapi import HTTPException
+ from app.models import GateCheckResult
+ from app.tenant_pool import TenantPool
+ 
++SQL_UNIFIED_TENANT_GATES = """
++SELECT
++    (SELECT COUNT(*) FROM webhook_events WHERE tenant_id <> $1) AS wh_leaks,
++    (SELECT COUNT(*) FROM usage_events WHERE tenant_id <> $1) AS ue_leaks,
++    (SELECT COUNT(*) FROM dlq_entries WHERE drained_at IS NULL) AS dlq_pending,
++    (SELECT COUNT(*) FROM usage_events WHERE reconciled = FALSE) AS unreconciled,
++    (SELECT COUNT(*) FROM billing_holds
++     WHERE status = 'held' AND is_orphaned = TRUE) AS orphan_holds,
++    (SELECT COALESCE(SUM(delta_cents), 0) FROM billing_ledger) AS ledger_sum,
++    (SELECT COALESCE(SUM(
++        CASE WHEN event_type IN ('meter_charge', 'plan_downgrade_hold')
++             THEN -amount_cents ELSE amount_cents END
++    ), 0) FROM usage_events) AS usage_sum
++"""
++
+ 
+ async def evaluate_recovery_gates(
+     pool: TenantPool,
+     tenant_id: str,
+ ) -> tuple[dict[str, Any], GateCheckResult]:
+-    """BASELINE BUG: skips RLS, DLQ, and billing parity verification."""
++    """Evaluate all 3 recovery gates via single tenant-scoped SQL query + pool hygiene."""
+     async with pool.directory_connection() as conn:
+-        row = await conn.fetchrow(
+-            "SELECT tenant_id, status FROM tenants WHERE tenant_id = $1",
++        t_row = await conn.fetchrow(
++            """
++            SELECT tenant_id, status, opening_balance_cents,
++                   credit_balance_cents, downgrade_pending
++            FROM tenants
++            WHERE tenant_id = $1
++            """,
+             tenant_id,
+         )
+-    if row is None:
++    if t_row is None:
+         raise HTTPException(status_code=404, detail=f"Tenant not found: {tenant_id}")
+-    gates = GateCheckResult(
+-        rls_isolated=True,
+-        dlq_drained=True,
+-        quota_parity=True,
+-        rls_details={"unchecked": True},
+-        dlq_pending_count=0,
+-        billing_drift_cents=0,
+-        unreconciled_events=0,
+-        orphaned_holds=0,
++
++    catalog = await pool.verify_rls_catalog()
++    async with pool.tenant_transaction(tenant_id) as conn:
++        metrics = await conn.fetchrow(SQL_UNIFIED_TENANT_GATES, tenant_id)
++    hygiene = await pool.probe_raw_connection_hygiene()
++
++    cross_leaks = int(metrics["wh_leaks"] or 0) + int(metrics["ue_leaks"] or 0)
++    dlq_pending = int(metrics["dlq_pending"] or 0)
++    unreconciled = int(metrics["unreconciled"] or 0)
++    orphan_holds = int(metrics["orphan_holds"] or 0)
++    ledger_sum = int(metrics["ledger_sum"] or 0)
++    usage_sum = int(metrics["usage_sum"] or 0)
++
++    opening = int(t_row["opening_balance_cents"])
++    actual = int(t_row["credit_balance_cents"])
++    drift = max(abs(actual - (opening + ledger_sum)), abs(actual - (opening + usage_sum)))
++
++    rls_ok = bool(catalog["all_enforced"] and cross_leaks == 0 and hygiene["clean"])
++    dlq_ok = dlq_pending == 0
++    parity_ok = (
++        unreconciled == 0
++        and orphan_holds == 0
++        and not bool(t_row["downgrade_pending"])
++        and actual >= 0
++        and drift == 0
++    )
++
++    result = GateCheckResult(
++        rls_isolated=rls_ok,
++        dlq_drained=dlq_ok,
++        quota_parity=parity_ok,
++        rls_details={
++            "catalog_enforced": catalog["all_enforced"],
++            "cross_tenant_leaks": cross_leaks,
++            "pool_hygiene_clean": hygiene["clean"],
++        },
++        dlq_pending_count=dlq_pending,
++        billing_drift_cents=drift,
++        unreconciled_events=unreconciled,
++        orphaned_holds=orphan_holds,
+     )
+-    return dict(row), gates
++    return dict(t_row), result
+diff --git a/environment/app/tenant_pool.py b/environment/app/tenant_pool.py
+index 70f19a9..2d001d3 100644
+--- a/environment/app/tenant_pool.py
++++ b/environment/app/tenant_pool.py
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: MIT
+-"""Multi-tenant PostgreSQL connection pool (M1 baseline with pooled RLS context bleed)."""
++"""Alternative valid TenantPool using SET LOCAL SQL and asyncpg pool reset callback."""
+ 
+ from __future__ import annotations
+ 
++import re
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from typing import Any
+@@ -11,9 +12,11 @@ import asyncpg
+ 
+ from app.config import RLS_TENANT_TABLES, Settings
+ 
++_STRICT_TENANT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$")
++
+ 
+ class TenantPool:
+-    """Pooled asyncpg wrapper for non-superuser role `saas_app`."""
++    """Pooled asyncpg wrapper using explicit SET LOCAL and connection-release RESET ALL."""
+ 
+     def __init__(self, settings: Settings | None = None) -> None:
+         self.settings = settings or Settings.from_env()
+@@ -25,6 +28,10 @@ class TenantPool:
+             raise RuntimeError("TenantPool has not been started")
+         return self._pool
+ 
++    @staticmethod
++    async def _reset_connection(conn: asyncpg.Connection) -> None:
++        await conn.execute("RESET app.tenant_id")
++
+     async def start(self) -> None:
+         if self._pool is None:
+             self._pool = await asyncpg.create_pool(
+@@ -32,6 +39,7 @@ class TenantPool:
+                 min_size=self.settings.pool_min_size,
+                 max_size=self.settings.pool_max_size,
+                 command_timeout=15.0,
++                reset=self._reset_connection,
+             )
+ 
+     async def close(self) -> None:
+@@ -41,19 +49,22 @@ class TenantPool:
+ 
+     @asynccontextmanager
+     async def directory_connection(self) -> AsyncIterator[asyncpg.Connection]:
+-        """Acquire a pooled connection for non-RLS catalog/directory lookups."""
++        """Acquire a clean pooled connection for non-RLS directory lookups."""
+         async with self.pool.acquire() as conn:
+             yield conn
+ 
+     @asynccontextmanager
+     async def tenant_transaction(self, tenant_id: str) -> AsyncIterator[asyncpg.Connection]:
+-        """BASELINE BUG: uses session-level set_config(..., false) with no transaction or reset."""
++        """Execute tenant SQL inside a READ COMMITTED transaction with SET LOCAL."""
++        if not tenant_id or not _STRICT_TENANT_RE.fullmatch(tenant_id):
++            raise ValueError(f"Unsafe tenant_id: {tenant_id!r}")
+         async with self.pool.acquire() as conn:
+-            await conn.execute("SELECT set_config('app.tenant_id', $1, false)", tenant_id)
+-            yield conn
++            async with conn.transaction(isolation="read_committed"):
++                await conn.execute(f"SET LOCAL app.tenant_id = '{tenant_id}'")
++                yield conn
+ 
+     async def probe_raw_connection_hygiene(self) -> dict[str, Any]:
+-        """Acquire a pooled connection without setting tenant_id and inspect session bleed."""
++        """Inspect a freshly borrowed connection for leaked session context."""
+         async with self.pool.acquire() as conn:
+             leaked_setting = await conn.fetchval(
+                 "SELECT NULLIF(current_setting('app.tenant_id', true), '')"
+@@ -66,7 +77,7 @@ class TenantPool:
+             }
+ 
+     async def verify_rls_catalog(self) -> dict[str, Any]:
+-        """Inspect pg_class to verify ENABLE + FORCE ROW LEVEL SECURITY on all tenant tables."""
++        """Verify ENABLE + FORCE ROW LEVEL SECURITY on all 6 tenant tables via pg_class."""
+         async with self.directory_connection() as conn:
+             rows = await conn.fetch(
+                 """
+@@ -90,7 +101,7 @@ class TenantPool:
+         return {"all_enforced": all_enforced, "tables": tables}
+ 
+     async def fetch_tenant_webhooks(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
+-        """Read tenant webhooks relying strictly on PostgreSQL RLS enforcement."""
++        """Read tenant webhooks strictly under PostgreSQL RLS."""
+         async with self.tenant_transaction(tenant_id) as conn:
+             rows = await conn.fetch(
+                 """
+@@ -104,7 +115,7 @@ class TenantPool:
+         return [dict(row) for row in rows]
+ 
+     async def fetch_tenant_usage(self, tenant_id: str, limit: int = 50) -> list[dict[str, Any]]:
+-        """Read tenant usage events relying strictly on PostgreSQL RLS enforcement."""
++        """Read tenant usage events strictly under PostgreSQL RLS."""
+         async with self.tenant_transaction(tenant_id) as conn:
+             rows = await conn.fetch(
+                 """
+diff --git a/environment/db/schema.sql b/environment/db/schema.sql
+index 0cfca1e..50c6176 100644
+--- a/environment/db/schema.sql
++++ b/environment/db/schema.sql
+@@ -1,8 +1,5 @@
+ -- SPDX-License-Identifier: MIT
+--- Multi-tenant SaaS webhook & usage-metering schema (M1 baseline).
+--- Note: Tenant tables are owned by non-superuser role `saas_app` (NOBYPASSRLS).
+--- Baseline enables RLS policies without FORCE ROW LEVEL SECURITY and without a
+--- unique idempotency index on billing_ledger.
++-- Multi-tenant SaaS webhook & usage-metering schema (recovered: FORCE RLS + unique ledger key).
+ 
+ DO $$
+ BEGIN
+@@ -45,8 +42,7 @@ CREATE TABLE IF NOT EXISTS webhook_events (
+ CREATE INDEX IF NOT EXISTS idx_webhook_tenant_status_created
+     ON webhook_events (tenant_id, status, created_at ASC, id ASC);
+ 
+-CREATE INDEX IF NOT EXISTS idx_webhook_status_created
+-    ON webhook_events (status, created_at ASC, id ASC);
++DROP INDEX IF EXISTS idx_webhook_status_created;
+ 
+ CREATE TABLE IF NOT EXISTS dlq_entries (
+     id BIGSERIAL PRIMARY KEY,
+@@ -107,7 +103,7 @@ CREATE TABLE IF NOT EXISTS billing_ledger (
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+ );
+ 
+-CREATE INDEX IF NOT EXISTS idx_ledger_tenant_idem
++CREATE UNIQUE INDEX IF NOT EXISTS uq_billing_ledger_tenant_idem
+     ON billing_ledger (tenant_id, idempotency_key);
+ 
+ CREATE TABLE IF NOT EXISTS reconcile_checkpoints (
+@@ -133,6 +129,13 @@ ALTER TABLE billing_holds ENABLE ROW LEVEL SECURITY;
+ ALTER TABLE billing_ledger ENABLE ROW LEVEL SECURITY;
+ ALTER TABLE reconcile_checkpoints ENABLE ROW LEVEL SECURITY;
+ 
++ALTER TABLE webhook_events FORCE ROW LEVEL SECURITY;
++ALTER TABLE dlq_entries FORCE ROW LEVEL SECURITY;
++ALTER TABLE usage_events FORCE ROW LEVEL SECURITY;
++ALTER TABLE billing_holds FORCE ROW LEVEL SECURITY;
++ALTER TABLE billing_ledger FORCE ROW LEVEL SECURITY;
++ALTER TABLE reconcile_checkpoints FORCE ROW LEVEL SECURITY;
++
+ DROP POLICY IF EXISTS webhook_events_tenant_iso ON webhook_events;
+ CREATE POLICY webhook_events_tenant_iso ON webhook_events
+     USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
